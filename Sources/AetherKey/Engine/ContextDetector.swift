@@ -35,6 +35,24 @@ public final class ContextDetector: Sendable {
         "com.microsoft.edgemac",
         "org.mozilla.firefox"
     ]
+
+    /// Applications whose IMK text clients stall, misreport, or drop cell edit sessions
+    /// when queried via `selectedRange()` or `attributedSubstring(from:)`.
+    private let avoidSurroundingTextBundleIDs: Set<String> = [
+        "com.microsoft.Excel",
+        "com.microsoft.Word",
+        "com.microsoft.Powerpoint",
+        "com.microsoft.PowerPoint",
+        "com.kingsoft.wpsoffice.mac"
+    ]
+
+    /// Returns whether the host application's IMK text client is known to misbehave,
+    /// drop cell edit sessions, or stall when queried via `selectedRange()` / `attributedSubstring(from:)`.
+    public func avoidsSurroundingTextQueries(bundleIdentifier: String?) -> Bool {
+        guard let bundleId = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleId.isEmpty else { return false }
+        return avoidSurroundingTextBundleIDs.contains(bundleId)
+    }
     
     /// Returns whether the target application is a terminal or code editor environment.
     public func isTerminalApp(bundleIdentifier: String?) -> Bool {

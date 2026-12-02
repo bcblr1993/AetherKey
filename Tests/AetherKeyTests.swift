@@ -10,6 +10,7 @@ import InputMethodKit
 final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
     var insertedText: String = ""
     var markedText: String = ""
+    var lastMarkedAttributedString: NSAttributedString?
     var markedSelection: NSRange = NSRange(location: 0, length: 0)
     var lastReplacementRange: NSRange = NSRange(location: NSNotFound, length: NSNotFound)
     var contextText: String?
@@ -17,24 +18,35 @@ final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
     var attributesCaretRect: NSRect?
     var lastFirstRectRange: NSRange?
     var caretRect: NSRect = NSRect(x: 200, y: 500, width: 0, height: 22)
+    var callLog: [String] = []
+    var selectedRangeCallCount: Int = 0
+    var attributedSubstringCallCount: Int = 0
     
     func insertText(_ string: Any!, replacementRange: NSRange) {
-        if let str = string as? String {
-            insertedText += str
-            if contextText != nil { contextText! += str }
-        }
+        let str = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        callLog.append("insertText:\(str)")
+        markedText = ""
+        insertedText += str
+        if contextText != nil { contextText! += str }
         self.lastReplacementRange = replacementRange
     }
     
     func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
-        if let str = string as? String {
+        if let attr = string as? NSAttributedString {
+            lastMarkedAttributedString = attr
+            markedText = attr.string
+            callLog.append("setMarkedText:\(attr.string)")
+        } else if let str = string as? String {
+            lastMarkedAttributedString = nil
             markedText = str
+            callLog.append("setMarkedText:\(str)")
         }
         self.markedSelection = selectionRange
         self.lastReplacementRange = replacementRange
     }
     
     func selectedRange() -> NSRange {
+        selectedRangeCallCount += 1
         return NSRange(location: (contextText ?? "" as String).utf16.count, length: 0)
     }
     
@@ -43,6 +55,7 @@ final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
     }
     
     func attributedSubstring(from range: NSRange) -> NSAttributedString? {
+        attributedSubstringCallCount += 1
         guard canReadSurroundingText, let text = contextText,
               range.location >= 0, range.location <= text.utf16.count,
               range.length <= text.utf16.count - range.location else { return nil }
@@ -85,7 +98,11 @@ final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
     func reset() {
         insertedText = ""
         markedText = ""
+        lastMarkedAttributedString = nil
         lastReplacementRange = NSRange(location: NSNotFound, length: NSNotFound)
+        callLog.removeAll()
+        selectedRangeCallCount = 0
+        attributedSubstringCallCount = 0
     }
 }
 
@@ -4112,5 +4129,376 @@ extension CompositionEditingTests {
         let image = AetherMenuBarIcon.image(size: 16)
         #expect(image.size == NSSize(width: 16, height: 16))
         #expect(image.isTemplate)
+    }
+
+    // MARK: - Excel, Office, Cross-App IMK & Remote Desktop Regression Tests
+    final class ExcelStrictMockClient: NSObject, IMKTextInput, @unchecked Sendable {
+    var cellText: String = ""
+    var markedText: String = ""
+    var isCellEditing: Bool = false
+    var lastMarkedAttributedString: NSAttributedString?
+    var selectedRangeCallCount: Int = 0
+    var attributedSubstringCallCount: Int = 0
+    var firstRectBeforeEditingCount: Int = 0
+    var callLog: [String] = []
+    var mockBundleIdentifier: String? = "com.microsoft.Excel"
+
+    func insertText(_ string: Any!, replacementRange: NSRange) {
+        let text = (string as? NSAttributedString)?.string ?? (string as? String) ?? ""
+        callLog.append("insertText:\(text)")
+        // Simulate Excel Ready-mode behavior: if an earlier empty setMarkedText("")
+        // exited the temporary cell edit session, insertText is dropped.
+        if !isCellEditing && markedText.isEmpty && !callLog.isEmpty {
+            let hadPriorMarked = callLog.contains(where: { $0.hasPrefix("setMarkedText:") })
+            if hadPriorMarked {
+                return
+            }
+        }
+        markedText = ""
+        cellText += text
+        isCellEditing = true
+    }
+
+    func setMarkedText(_ string: Any!, selectionRange: NSRange, replacementRange: NSRange) {
+        let attr = string as? NSAttributedString
+        let text = attr?.string ?? (string as? String) ?? ""
+        lastMarkedAttributedString = attr
+        markedText = text
+        callLog.append("setMarkedText:\(text)")
+        if text.isEmpty {
+            isCellEditing = false
+        } else {
+            isCellEditing = true
+        }
+    }
+
+    func selectedRange() -> NSRange {
+        selectedRangeCallCount += 1
+        return NSRange(location: NSNotFound, length: 0)
+    }
+
+    func markedRange() -> NSRange {
+        return isCellEditing ? NSRange(location: 0, length: (markedText as NSString).length) : NSRange(location: NSNotFound, length: 0)
+    }
+
+    func attributedSubstring(from range: NSRange) -> NSAttributedString? {
+        attributedSubstringCallCount += 1
+        return nil
+    }
+
+    func length() -> Int { (cellText as NSString).length }
+    func characterIndex(for point: NSPoint, tracking: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>?) -> Int { 0 }
+
+    func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>?) -> [AnyHashable: Any]? {
+        if !isCellEditing {
+            firstRectBeforeEditingCount += 1
+            lineRect?.pointee = .zero
+            return [:]
+        }
+        lineRect?.pointee = NSRect(x: 320, y: 640, width: 1, height: 18)
+        return [:]
+    }
+
+    func validAttributesForMarkedText() -> [Any]? { nil }
+    func overrideKeyboard(withKeyboardNamed keyboardUniqueName: String?) {}
+    func selectMode(_ modeIdentifier: String?) {}
+    func supportsUnicode() -> Bool { true }
+    func bundleIdentifier() -> String? { mockBundleIdentifier }
+    func windowLevel() -> CGWindowLevel { 0 }
+    func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { true }
+    func uniqueClientIdentifierString() -> String? { "excel-grid-cell" }
+    func string(from range: NSRange, actualRange: NSRangePointer?) -> String? { nil }
+
+    func firstRect(forCharacterRange aRange: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        if !isCellEditing {
+            firstRectBeforeEditingCount += 1
+            return .zero
+        }
+        return NSRect(x: 320, y: 640, width: 1, height: 18)
+    }
+}
+
+    private func makeFunctionKeyEvent(scalar: UInt16, keyCode: UInt16 = 0, modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+        let str = String(UnicodeScalar(scalar)!)
+        return makeKeyEvent(char: str, keyCode: keyCode, modifiers: modifiers)
+    }
+
+    @Test("Excel Ready-mode cell accepts Chinese composition, partial commits, raw Return, and Escape without setMarkedText(\"\") before insertText")
+    @MainActor
+    func excelReadyModeCellCompositionAndCommit() {
+        let settings = AetherSettings.shared
+        let prevScheme = settings.pinyinScheme
+        let prevPangu = settings.isPanguSpacingEnabled
+        settings.pinyinScheme = .full
+        settings.isPanguSpacingEnabled = false
+        defer {
+            settings.pinyinScheme = prevScheme
+            settings.isPanguSpacingEnabled = prevPangu
+        }
+
+        let excel = ExcelStrictMockClient()
+        let controller = AetherInputController(server: nil, delegate: nil, client: excel)!
+        controller.activateServer(excel)
+
+        // 1. Full composition + Space commit ("nihao" -> "你好")
+        for (ch, code) in [("n", 45), ("i", 34), ("h", 4), ("a", 0), ("o", 31)] as [(String, UInt16)] {
+            #expect(controller.handle(makeKeyEvent(char: ch, keyCode: code), client: excel))
+        }
+        let markedAttr = excel.lastMarkedAttributedString
+        #expect(markedAttr != nil)
+        #expect(markedAttr?.string == "nihao")
+        #expect((markedAttr?.attribute(.underlineStyle, at: 0, effectiveRange: nil) as? Int) != nil)
+        #expect(excel.firstRectBeforeEditingCount == 0)
+
+        #expect(controller.handle(makeKeyEvent(char: " ", keyCode: 49), client: excel))
+        #expect(excel.cellText == "你好")
+        #expect(excel.markedText.isEmpty)
+        #expect(excel.selectedRangeCallCount == 0)
+        #expect(excel.attributedSubstringCallCount == 0)
+        #expect(excel.callLog.last == "insertText:你好")
+        #expect(!excel.callLog.contains("setMarkedText:"))
+
+        // 2. Partial commit ("jintiantianqi" -> pick prefix "今天" then Space for "天气")
+        excel.cellText = ""
+        excel.isCellEditing = false
+        excel.callLog.removeAll()
+        for ch in "jintiantianqi" {
+            #expect(controller.handle(makeKeyEvent(char: String(ch), keyCode: 0), client: excel))
+        }
+        let partialIdx = CandidatePanelHolder.shared.state.candidates.firstIndex(where: { $0.text == "今天" && $0.consumedInputLength == 7 })
+        #expect(partialIdx != nil)
+        let digit = String((partialIdx ?? 1) + 1)
+        #expect(controller.handle(makeKeyEvent(char: digit, keyCode: 19), client: excel))
+        #expect(excel.cellText == "今天")
+        #expect(excel.markedText == "tianqi")
+        #expect(controller.handle(makeKeyEvent(char: " ", keyCode: 49), client: excel))
+        #expect(excel.cellText == "今天天气")
+        #expect(excel.markedText.isEmpty)
+
+        // 3. Raw Return commit ("swift" + Return)
+        excel.cellText = ""
+        excel.isCellEditing = false
+        excel.callLog.removeAll()
+        for ch in "swift" {
+            #expect(controller.handle(makeKeyEvent(char: String(ch), keyCode: 0), client: excel))
+        }
+        #expect(controller.handle(makeKeyEvent(char: "\r", keyCode: 36), client: excel))
+        #expect(excel.cellText == "swift")
+        #expect(excel.markedText.isEmpty)
+
+        // 4. Escape cancel clears marked text and leaves cell empty
+        excel.cellText = ""
+        excel.isCellEditing = false
+        excel.callLog.removeAll()
+        for ch in "nihao" {
+            #expect(controller.handle(makeKeyEvent(char: String(ch), keyCode: 0), client: excel))
+        }
+        #expect(excel.isCellEditing)
+        #expect(controller.handle(makeKeyEvent(char: "\u{1B}", keyCode: 53), client: excel))
+        #expect(excel.cellText.isEmpty)
+        #expect(excel.markedText.isEmpty)
+        #expect(!excel.isCellEditing)
+        #expect(excel.selectedRangeCallCount == 0)
+        #expect(excel.attributedSubstringCallCount == 0)
+    }
+
+    @Test("ContextDetector flags Office and WPS hosts while keeping standard Cocoa apps untouched")
+    @MainActor
+    func officeAndWpsSurroundingTextGuard() {
+        let detector = ContextDetector.shared
+        #expect(detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.microsoft.Excel"))
+        #expect(detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.microsoft.Word"))
+        #expect(detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.microsoft.Powerpoint"))
+        #expect(detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.microsoft.PowerPoint"))
+        #expect(detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.kingsoft.wpsoffice.mac"))
+
+        #expect(!detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.apple.Notes"))
+        #expect(!detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.apple.TextEdit"))
+        #expect(!detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.apple.Safari"))
+        #expect(!detector.avoidsSurroundingTextQueries(bundleIdentifier: "com.google.Chrome"))
+        #expect(!detector.avoidsSurroundingTextQueries(bundleIdentifier: nil))
+
+        let wps = MockTextInputClient()
+        wps.mockBundleIdentifier = "com.kingsoft.wpsoffice.mac"
+        let controller = AetherInputController(server: nil, delegate: nil, client: wps)!
+        controller.activateServer(wps)
+        #expect(controller.handle(makeKeyEvent(char: "n", keyCode: 45), client: wps))
+        #expect(controller.handle(makeKeyEvent(char: "i", keyCode: 34), client: wps))
+        #expect(controller.handle(makeKeyEvent(char: " ", keyCode: 49), client: wps))
+        #expect(!wps.insertedText.isEmpty)
+        #expect(wps.selectedRangeCallCount == 0)
+        #expect(wps.attributedSubstringCallCount == 0)
+
+        let notes = MockTextInputClient()
+        notes.mockBundleIdentifier = "com.apple.Notes"
+        notes.contextText = "你好"
+        let notesController = AetherInputController(server: nil, delegate: nil, client: notes)!
+        notesController.activateServer(notes)
+        #expect(notesController.handle(makeKeyEvent(char: "m", keyCode: 46), client: notes))
+        #expect(notesController.handle(makeKeyEvent(char: "a", keyCode: 0), client: notes))
+        #expect(notesController.handle(makeKeyEvent(char: " ", keyCode: 49), client: notes))
+        #expect(!notes.callLog.contains("setMarkedText:"))
+        #expect(notes.markedText.isEmpty)
+        #expect(notes.selectedRangeCallCount > 0)
+    }
+
+    @Test("Remote desktop Unicode-injected events (keyCode == 0) support full typing, editing, navigation, and paging")
+    @MainActor
+    func remoteDesktopZeroKeyCodeUnicodeEvents() {
+        let settings = AetherSettings.shared
+        let prevScheme = settings.pinyinScheme
+        let prevFourArrow = settings.isFourArrowSelectionEnabled
+        settings.pinyinScheme = .full
+        settings.isFourArrowSelectionEnabled = false
+        defer {
+            settings.pinyinScheme = prevScheme
+            settings.isFourArrowSelectionEnabled = prevFourArrow
+        }
+
+        let client = MockTextInputClient()
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        controller.activateServer(client)
+
+        // 1. Typing + Space with keyCode == 0 ("nihao" -> "你好")
+        for ch in "nihao" {
+            #expect(controller.handle(makeKeyEvent(char: String(ch), keyCode: 0), client: client))
+        }
+        #expect(controller.handle(makeKeyEvent(char: " ", keyCode: 0), client: client))
+        #expect(client.insertedText == "你好")
+
+        // 2. Typing + Return with keyCode == 0 ("swift" -> "swift")
+        client.reset()
+        let rawController = AetherInputController(server: nil, delegate: nil, client: client)!
+        rawController.activateServer(client)
+        for ch in "swift" {
+            #expect(rawController.handle(makeKeyEvent(char: String(ch), keyCode: 0), client: client))
+        }
+        #expect(rawController.handle(makeKeyEvent(char: "\r", keyCode: 0), client: client))
+        #expect(client.insertedText == "swift")
+
+        // 3. Backspace, Left/Right arrows, Up/Down, Tab/BackTab, Paging (-/=), Escape with keyCode == 0
+        client.reset()
+        for ch in "nihaox" {
+            #expect(controller.handle(makeKeyEvent(char: String(ch), keyCode: 0), client: client))
+        }
+        #expect(controller.handle(makeKeyEvent(char: "\u{7F}", keyCode: 0), client: client))
+        #expect(client.markedText == "nihao")
+
+        #expect(controller.handle(makeFunctionKeyEvent(scalar: UInt16(NSLeftArrowFunctionKey)), client: client))
+        #expect(controller.handle(makeFunctionKeyEvent(scalar: UInt16(NSRightArrowFunctionKey)), client: client))
+        #expect(controller.handle(makeFunctionKeyEvent(scalar: UInt16(NSDownArrowFunctionKey)), client: client))
+        #expect(controller.handle(makeFunctionKeyEvent(scalar: UInt16(NSUpArrowFunctionKey)), client: client))
+        #expect(controller.handle(makeKeyEvent(char: "\t", keyCode: 0), client: client))
+        #expect(controller.handle(makeKeyEvent(char: "\u{19}", keyCode: 0), client: client))
+        #expect(controller.handle(makeKeyEvent(char: "=", keyCode: 0), client: client))
+        #expect(controller.handle(makeKeyEvent(char: "-", keyCode: 0), client: client))
+        #expect(controller.handle(makeKeyEvent(char: "\u{1B}", keyCode: 0), client: client))
+        #expect(client.markedText.isEmpty)
+        #expect(client.insertedText.isEmpty)
+    }
+
+    @Test("Remote desktop keyCode-only events (empty characters) synthesize ASCII and commit candidates")
+    @MainActor
+    func remoteDesktopKeyCodeOnlyEvents() {
+        let settings = AetherSettings.shared
+        let prevScheme = settings.pinyinScheme
+        settings.pinyinScheme = .full
+        defer { settings.pinyinScheme = prevScheme }
+
+        let client = MockTextInputClient()
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        controller.activateServer(client)
+
+        // n (45), i (34), Space (49) with empty characters strings
+        #expect(controller.handle(makeKeyEvent(char: "", keyCode: 45), client: client))
+        #expect(controller.handle(makeKeyEvent(char: "", keyCode: 34), client: client))
+        #expect(client.markedText == "ni")
+        #expect(controller.handle(makeKeyEvent(char: "", keyCode: 49), client: client))
+        #expect(client.insertedText == "你")
+        #expect(client.markedText.isEmpty)
+    }
+
+    @Test("Non-ASCII character injected during composition commits current selection and passes through")
+    @MainActor
+    func remoteNonAsciiInjectionDuringComposition() {
+        let settings = AetherSettings.shared
+        let prevScheme = settings.pinyinScheme
+        settings.pinyinScheme = .full
+        defer { settings.pinyinScheme = prevScheme }
+
+        let client = MockTextInputClient()
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        controller.activateServer(client)
+
+        #expect(controller.handle(makeKeyEvent(char: "n", keyCode: 45), client: client))
+        #expect(controller.handle(makeKeyEvent(char: "i", keyCode: 34), client: client))
+        #expect(!controller.handle(makeKeyEvent(char: "好", keyCode: 0), client: client))
+        #expect(client.insertedText == "你")
+        #expect(client.markedText.isEmpty)
+    }
+
+    @Test("Remote desktop Shift and CapsLock flagsChanged quirks toggle input mode reliably")
+    @MainActor
+    func remoteDesktopShiftAndCapsLockToggles() {
+        let settings = AetherSettings.shared
+        let prevShift = settings.shiftSwitchMode
+        let prevCaps = settings.capsLockSwitchMode
+        settings.shiftSwitchMode = .both
+        settings.capsLockSwitchMode = .toggleChineseEnglish
+        defer {
+            settings.shiftSwitchMode = prevShift
+            settings.capsLockSwitchMode = prevCaps
+        }
+
+        let client = MockTextInputClient()
+        client.mockBundleIdentifier = "test.remote.\(UUID().uuidString)"
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        controller.activateServer(client)
+
+        // 1. Rapid Shift tap (0ms gap in same remote frame) toggles Chinese -> English
+        _ = controller.handle(makeFlagsEvent(modifiers: [.shift], keyCode: 56), client: client)
+        _ = controller.handle(makeFlagsEvent(modifiers: [], keyCode: 56), client: client)
+        #expect(!controller.handle(makeKeyEvent(char: "a", keyCode: 0), client: client))
+
+        // 2. Shift+A keyDown without trailing Shift-up flagsChanged followed by a normal key must not lock out Shift tap
+        _ = controller.handle(makeKeyEvent(char: "A", keyCode: 0, modifiers: [.shift]), client: client)
+        _ = controller.handle(makeKeyEvent(char: "b", keyCode: 11), client: client)
+        _ = controller.handle(makeFlagsEvent(modifiers: [.shift], keyCode: 56), client: client)
+        _ = controller.handle(makeFlagsEvent(modifiers: [], keyCode: 56), client: client)
+        #expect(controller.handle(makeKeyEvent(char: "n", keyCode: 45), client: client))
+        controller.resetComposition(client: client)
+
+        // 3. Shift tap while CapsLock is active still toggles
+        _ = controller.handle(makeFlagsEvent(modifiers: [.capsLock, .shift], keyCode: 56), client: client)
+        _ = controller.handle(makeFlagsEvent(modifiers: [.capsLock], keyCode: 56), client: client)
+        #expect(!controller.handle(makeKeyEvent(char: "a", keyCode: 0), client: client))
+
+        // 4. Remote CapsLock flagsChanged with keyCode == 0 toggles when capsLock flag changes
+        _ = controller.handle(makeFlagsEvent(modifiers: [], keyCode: 0), client: client)
+        #expect(controller.handle(makeKeyEvent(char: "n", keyCode: 45), client: client))
+        controller.resetComposition(client: client)
+    }
+
+    @Test("didCommand(by:client:) passes through when empty and handles composition commands when active")
+    @MainActor
+    func didCommandBySelectorHandling() {
+        let client = MockTextInputClient()
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        controller.activateServer(client)
+
+        #expect(!controller.didCommand(by: #selector(NSResponder.deleteBackward(_:)), client: client))
+
+        #expect(controller.inputText("nihaox", client: client))
+        #expect(controller.didCommand(by: #selector(NSResponder.deleteBackward(_:)), client: client))
+        #expect(client.markedText == "nihao")
+
+        #expect(controller.didCommand(by: #selector(NSResponder.moveDown(_:)), client: client))
+        #expect(controller.didCommand(by: #selector(NSResponder.insertNewline(_:)), client: client))
+        #expect(client.insertedText == "nihao")
+        #expect(client.markedText.isEmpty)
+
+        #expect(controller.inputText("ni", client: client))
+        #expect(controller.didCommand(by: #selector(NSResponder.cancelOperation(_:)), client: client))
+        #expect(client.markedText.isEmpty)
     }
 }

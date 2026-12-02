@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import InputMethodKit
 
 /// Global shared candidate panel instance
@@ -133,7 +134,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             ? "五笔 86 · \(WubiEngine.shared.entryCount.formatted()) 条编码"
             : "\(PinyinLexicon.entryCount.formatted()) 条拼音词库"
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.4") · \(dictionaryTitle) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.0.5") · \(dictionaryTitle) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)",
             action: nil,
             keyEquivalent: ""
         )
@@ -413,8 +414,129 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         openToolbox(tab: nil, client: activeClient)
     }
 
+    public override func hidePalettes() {
+        onMainActor {
+            CandidatePanelHolder.shared.dismiss()
+            ToolboxPanelHolder.shared.dismiss()
+        }
+        super.hidePalettes()
+    }
+
     public override func recognizedEvents(_ sender: Any!) -> Int {
         return Int(NSEvent.EventTypeMask.keyDown.rawValue | NSEvent.EventTypeMask.flagsChanged.rawValue)
+    }
+
+    // MARK: - Remote Desktop / Synthetic Key Normalization
+    private static let ansiKeyCodeToCharacter: [UInt16: (normal: String, shifted: String)] = [
+        0: ("a", "A"), 1: ("s", "S"), 2: ("d", "D"), 3: ("f", "F"),
+        4: ("h", "H"), 5: ("g", "G"), 6: ("z", "Z"), 7: ("x", "X"),
+        8: ("c", "C"), 9: ("v", "V"), 11: ("b", "B"), 12: ("q", "Q"),
+        13: ("w", "W"), 14: ("e", "E"), 15: ("r", "R"), 16: ("y", "Y"),
+        17: ("t", "T"), 18: ("1", "!"), 19: ("2", "@"), 20: ("3", "#"),
+        21: ("4", "$"), 22: ("6", "^"), 23: ("5", "%"), 24: ("=", "+"),
+        25: ("9", "("), 26: ("7", "&"), 27: ("-", "_"), 28: ("8", "*"),
+        29: ("0", ")"), 30: ("]", "}"), 31: ("o", "O"), 32: ("u", "U"),
+        33: ("[", "{"), 34: ("i", "I"), 35: ("p", "P"), 36: ("\r", "\r"),
+        37: ("l", "L"), 38: ("j", "J"), 39: ("'", "\""), 40: ("k", "K"),
+        41: (";", ":"), 42: ("\\", "|"), 43: (",", "<"), 44: ("/", "?"),
+        45: ("n", "N"), 46: ("m", "M"), 47: (".", ">"), 48: ("\t", "\u{19}"),
+        49: (" ", " "), 50: ("`", "~"), 51: ("\u{7F}", "\u{7F}"), 53: ("\u{1B}", "\u{1B}"),
+        65: (".", "."), 67: ("*", "*"), 69: ("+", "+"), 75: ("/", "/"),
+        76: ("\r", "\r"), 78: ("-", "-"), 81: ("=", "="),
+        82: ("0", "0"), 83: ("1", "1"), 84: ("2", "2"), 85: ("3", "3"),
+        86: ("4", "4"), 87: ("5", "5"), 88: ("6", "6"), 89: ("7", "7"),
+        91: ("8", "8"), 92: ("9", "9")
+    ]
+
+    private static let shiftPunctuationMap: [Character: String] = [
+        "1": "!", "2": "@", "3": "#", "4": "$", "5": "%",
+        "6": "^", "7": "&", "8": "*", "9": "(", "0": ")",
+        "-": "_", "=": "+", "[": "{", "]": "}", "\\": "|",
+        ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?", "`": "~"
+    ]
+
+    private static func effectiveCharacters(for event: NSEvent) -> String? {
+        if let chars = event.characters, !chars.isEmpty {
+            return chars
+        }
+        let flags = event.modifierFlags
+        guard flags.intersection([.command, .control, .option]).isEmpty else {
+            return nil
+        }
+        let isShift = flags.contains(.shift)
+        let isCaps = flags.contains(.capsLock)
+        if let base = event.charactersIgnoringModifiers, !base.isEmpty {
+            if base.count == 1, let ch = base.first, ch.isASCII {
+                if ch.isLetter {
+                    let uppercase = (isShift != isCaps)
+                    return uppercase ? String(ch).uppercased() : String(ch).lowercased()
+                }
+                if isShift, let shifted = shiftPunctuationMap[ch] {
+                    return shifted
+                }
+            }
+            return base
+        }
+        if let mapped = ansiKeyCodeToCharacter[event.keyCode] {
+            if mapped.normal.count == 1, let ch = mapped.normal.first, ch.isASCII && ch.isLetter {
+                let uppercase = (isShift != isCaps)
+                return uppercase ? mapped.shifted : mapped.normal
+            }
+            return isShift ? mapped.shifted : mapped.normal
+        }
+        return nil
+    }
+
+    private static func effectiveKeyCode(for event: NSEvent, characters: String?) -> UInt16 {
+        if let chars = characters, !chars.isEmpty {
+            if chars == " " { return 49 }
+            if chars == "\r" || chars == "\n" || chars == "\u{03}" { return 36 }
+            if chars == "\u{7F}" || chars == "\u{08}" { return 51 }
+            if chars == "\u{1B}" { return 53 }
+            if chars == "\t" || chars == "\u{19}" { return 48 }
+            if chars.unicodeScalars.count == 1, let scalar = chars.unicodeScalars.first {
+                switch scalar.value {
+                case 0xF700: return 126 // Up
+                case 0xF701: return 125 // Down
+                case 0xF702: return 123 // Left
+                case 0xF703: return 124 // Right
+                case 0xF728: return 117 // Forward Delete
+                case 0xF729: return 115 // Home
+                case 0xF72B: return 119 // End
+                case 0xF72C: return 116 // Page Up
+                case 0xF72D: return 121 // Page Down
+                default: break
+                }
+            }
+        }
+        if event.keyCode == 0 {
+            if let chars = characters, chars.count == 1, let ch = chars.first {
+                switch ch {
+                case "-": return 27
+                case "=": return 24
+                case ",": return 43
+                case ".": return 47
+                case ";": return 41
+                case "[": return 33
+                case "]": return 30
+                default: break
+                }
+            }
+            let flags = event.modifierFlags
+            if flags.contains(.control) || flags.contains(.option),
+               let base = event.charactersIgnoringModifiers?.lowercased() {
+                switch base {
+                case ".": return 47
+                case "f": return 3
+                case "v": return 9
+                case "e": return 14
+                case "p": return 35
+                case "u": return 32
+                default: break
+                }
+            }
+        }
+        return event.keyCode
     }
 
     // MARK: - Synchronous Event Interception
@@ -441,23 +563,33 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return false
         }
 
-        // Shift or other key held while keyDown pressed -> disqualify pending Shift single-tap
-        if shiftSoleModifier || event.modifierFlags.contains(.shift) {
+        // Shift or other key held while keyDown pressed -> disqualify pending Shift single-tap.
+        // If Shift is no longer held (e.g. a remote Shift+key dropped its trailing flagsChanged),
+        // clear the sticky lockout so subsequent Shift taps continue working.
+        if event.modifierFlags.contains(.shift) {
             shiftSoleModifier = false
-            shiftDisqualifiedUntilAllReleased = event.modifierFlags.contains(.shift)
+            shiftDisqualifiedUntilAllReleased = true
             shiftPressKeyCode = 0
+        } else {
+            if shiftSoleModifier {
+                shiftSoleModifier = false
+                shiftPressKeyCode = 0
+            }
+            shiftDisqualifiedUntilAllReleased = false
         }
 
+        let resolvedChars = Self.effectiveCharacters(for: event)
+        let keyCode = Self.effectiveKeyCode(for: event, characters: resolvedChars)
         let flags = event.modifierFlags
         let bareModifiers = flags.intersection([.command, .control, .option, .shift])
-        let isPlainBackspace = (event.keyCode == 51 && flags.intersection([.command, .control, .option]).isEmpty)
+        let isPlainBackspace = (keyCode == 51 && flags.intersection([.command, .control, .option]).isEmpty)
         if !isPlainBackspace {
             lastAutoPairedCloseChar = nil
         }
 
         // Candidate management never commits the composition or reaches the host app.
         if !buffer.isEmpty, flagsForManagement(event) {
-            switch event.keyCode {
+            switch keyCode {
             case 35: manageSelectedCandidate(.pin, client: sender); return true
             case 32: manageSelectedCandidate(.unpin, client: sender); return true
             case 51: manageSelectedCandidate(.forget, client: sender); return true
@@ -467,7 +599,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
         // Consume only Ctrl + period before generic shortcut pass-through. Do not
         // commit raw pinyin, move its caret, or rebuild the candidate panel.
-        if event.keyCode == 47, bareModifiers == [.control] {
+        if keyCode == 47, bareModifiers == [.control] {
             if !event.isARepeat {
                 AetherSettings.shared.isEnglishPunctuationEnabled.toggle()
                 showPunctuationHUD(client: sender)
@@ -476,7 +608,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         // Consume Ctrl + Shift + F for Simplified/Traditional toggle while preserving any active composition.
-        if event.keyCode == 3, bareModifiers == [.control, .shift] {
+        if keyCode == 3, bareModifiers == [.control, .shift] {
             if !event.isARepeat {
                 AetherSettings.shared.isTraditionalChineseEnabled.toggle()
                 showScriptHUD(client: sender)
@@ -488,7 +620,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         // Consume Ctrl + Shift + V to toggle ToolboxPanel on Clipboard tab
-        if event.keyCode == 9, bareModifiers == [.control, .shift] {
+        if keyCode == 9, bareModifiers == [.control, .shift] {
             if !event.isARepeat {
                 if !buffer.isEmpty {
                     commitRaw(client: sender)
@@ -499,7 +631,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         // Consume Ctrl + Shift + E to toggle ToolboxPanel on Symbols tab
-        if event.keyCode == 14, bareModifiers == [.control, .shift] {
+        if keyCode == 14, bareModifiers == [.control, .shift] {
             if !event.isARepeat {
                 if !buffer.isEmpty {
                     commitRaw(client: sender)
@@ -519,18 +651,16 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
         // Intercept navigation/commit keys while floating ToolboxPanel is visible and composition buffer is empty
         if buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible }) {
-            if handleToolboxKeyEvent(event, bareModifiers: bareModifiers) {
+            if handleToolboxKeyEvent(keyCode: keyCode, characters: resolvedChars, bareModifiers: bareModifiers) {
                 return true
             }
         }
 
         // If in English mode and buffer is empty, instant pass-through while syncing context
         if inputMode == .english && buffer.isEmpty {
-            syncPassThroughContext(from: event)
+            syncPassThroughContext(keyCode: keyCode, characters: resolvedChars)
             return false
         }
-
-        let keyCode = event.keyCode
 
         // 2. State Machine: Buffer is Non-Empty (Composition in progress)
         // Handle editing and navigation keys by keyCode even if characters string is empty or private-use
@@ -650,7 +780,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                     // Option + Tab: Toggle between 卷轴 (scroll) and 翻页 (paging) modes
                     toggleViewMode(client: sender)
                     return true
-                } else if flags.contains(.shift) {
+                } else if flags.contains(.shift) || resolvedChars == "\u{19}" {
                     // Shift + Tab: Move selection backwards
                     moveSelection(delta: -1, client: sender)
                     return true
@@ -701,7 +831,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         // Intercept characters for composition insertion and punctuation
-        guard let characters = event.characters, !characters.isEmpty else {
+        guard let characters = resolvedChars, !characters.isEmpty else {
             return false
         }
 
@@ -736,7 +866,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             }
 
             // Record raw space, digit, or visible ASCII character for contextual decimal/Pangu tracking
-            syncPassThroughContext(from: event)
+            syncPassThroughContext(keyCode: keyCode, characters: characters)
 
             // Unhandled pass-through
             return false
@@ -774,10 +904,10 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return true
         }
 
-        // Character appending: letters (preserving original case in rawBuffer), digits in v-mode, math operators, or apostrophe
+        // Character appending: ASCII letters (preserving original case in rawBuffer), math operators, or apostrophe
         if let firstChar = characters.first {
             if (firstChar == ";" && schemeUsesSemicolonFinal && acceptsSemicolonFinal)
-                || firstChar.isLetter
+                || (firstChar.isASCII && firstChar.isLetter)
                 || (firstChar == "'" && (compositionScheme != .wubi86 || buffer.hasPrefix("z")))
                 || (isCalculatorComposition && !VModeCalculator.isMacroKeywordMode(buffer) && "+-*/.()^%".contains(firstChar)) {
                 appendCode(characters, client: sender)
@@ -794,9 +924,98 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 commitSmartPunctuation(firstChar, client: sender)
                 return true
             }
+
+            // Non-ASCII text (e.g. injected directly by a remote desktop client's local IME):
+            // commit current composition and let the injected character pass through untouched.
+            if !firstChar.isASCII,
+               !characters.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
+                commitCurrentSelection(client: sender)
+                return false
+            }
         }
 
         return false
+    }
+
+    // MARK: - Keybinding Command & Text Stream Fallbacks
+    public override func didCommand(by aSelector: Selector!, client sender: Any!) -> Bool {
+        self.activeClient = sender as AnyObject?
+        onMainActor { Self.currentActive = self }
+        guard !buffer.isEmpty, let aSelector else { return false }
+
+        switch aSelector {
+        case #selector(NSResponder.deleteBackward(_:)):
+            let start = max(0, compositionCursor - 1)
+            guard start < compositionCursor else { return true }
+            replaceComposition(start..<compositionCursor, with: "")
+            if buffer.isEmpty {
+                resetComposition(client: sender)
+            } else {
+                updateCandidates(client: sender)
+            }
+            return true
+        case #selector(NSResponder.deleteForward(_:)):
+            if compositionCursor < buffer.count {
+                replaceComposition(compositionCursor..<(compositionCursor + 1), with: "")
+                if buffer.isEmpty {
+                    resetComposition(client: sender)
+                } else {
+                    updateCandidates(client: sender)
+                }
+            }
+            return true
+        case #selector(NSResponder.insertNewline(_:)),
+             #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            commitRaw(client: sender)
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            resetComposition(client: sender)
+            return true
+        case #selector(NSResponder.moveUp(_:)):
+            moveSelection(delta: -1, client: sender)
+            return true
+        case #selector(NSResponder.moveDown(_:)):
+            moveSelection(delta: 1, client: sender)
+            return true
+        case #selector(NSResponder.moveLeft(_:)):
+            if AetherSettings.shared.isFourArrowSelectionEnabled {
+                moveSelection(delta: -1, client: sender)
+            } else {
+                compositionCursor = max(0, compositionCursor - 1)
+                updateClientMarkedText(client: sender); renderPanel(client: sender)
+            }
+            return true
+        case #selector(NSResponder.moveRight(_:)):
+            if AetherSettings.shared.isFourArrowSelectionEnabled {
+                moveSelection(delta: 1, client: sender)
+            } else {
+                compositionCursor = min(buffer.count, compositionCursor + 1)
+                updateClientMarkedText(client: sender); renderPanel(client: sender)
+            }
+            return true
+        case #selector(NSResponder.insertTab(_:)):
+            moveSelection(delta: 1, client: sender)
+            return true
+        case #selector(NSResponder.insertBacktab(_:)):
+            moveSelection(delta: -1, client: sender)
+            return true
+        case #selector(NSResponder.moveToBeginningOfLine(_:)):
+            compositionCursor = 0
+            updateClientMarkedText(client: sender); renderPanel(client: sender)
+            return true
+        case #selector(NSResponder.moveToEndOfLine(_:)):
+            compositionCursor = buffer.count
+            updateClientMarkedText(client: sender); renderPanel(client: sender)
+            return true
+        case #selector(NSResponder.pageUp(_:)):
+            flipPage(delta: -1, client: sender)
+            return true
+        case #selector(NSResponder.pageDown(_:)):
+            flipPage(delta: 1, client: sender)
+            return true
+        default:
+            return false
+        }
     }
 
     // MARK: - Text Stream Fallback for Standard Text Fields
@@ -854,7 +1073,21 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                     committedContextEnd = nil
                 }
             } else {
-                if char == " " {
+                if char == "\u{7F}" || char == "\u{08}" {
+                    let start = max(0, compositionCursor - 1)
+                    if start < compositionCursor {
+                        replaceComposition(start..<compositionCursor, with: "")
+                        if buffer.isEmpty {
+                            resetComposition(client: sender)
+                        } else {
+                            updateCandidates(client: sender)
+                        }
+                    }
+                    handled = true
+                } else if char == "\u{1B}" {
+                    resetComposition(client: sender)
+                    handled = true
+                } else if char == " " {
                     commitCurrentSelection(client: sender)
                     handled = true
                 } else if char == "\n" || char == "\r" {
@@ -877,7 +1110,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                     }
                 } else if VModeCalculator.isMacroKeywordMode(buffer) && char.isNumber {
                     handled = true
-                } else if (char == ";" && schemeUsesSemicolonFinal && acceptsSemicolonFinal) || lowerChar.isLetter || (lowerChar == "'" && (compositionScheme != .wubi86 || buffer.hasPrefix("z"))) {
+                } else if (char == ";" && schemeUsesSemicolonFinal && acceptsSemicolonFinal)
+                            || (lowerChar.isASCII && lowerChar.isLetter)
+                            || (lowerChar == "'" && (compositionScheme != .wubi86 || buffer.hasPrefix("z"))) {
                     appendCode(String(char), client: sender)
                     if partialComposedText.isEmpty {
                         originalFullBuffer = buffer
@@ -888,6 +1123,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                     commitCurrentSelection(client: sender)
                     commitSmartPunctuation(char, client: sender)
                     handled = true
+                } else if !char.isASCII,
+                          !char.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
+                    commitCurrentSelection(client: sender)
                 }
             }
         }
@@ -942,14 +1180,23 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 committedContext = compositionContext
             }
             compositionPrecedingChar = effectivePrecedingChar(client: resolved)
-            lastCompositionCaretRect = queryHostCaretRect(client: resolved)
+            // Defer caret query until after updateClientMarkedText sends setMarkedText so
+            // grid/cell hosts (e.g. Excel) enter cell edit mode before geometry is queried.
+            lastCompositionCaretRect = nil
             onMainActor { CandidatePanelHolder.shared.resetAnchor() }
         }
         replaceComposition(compositionCursor..<compositionCursor, with: text)
     }
 
+    private func avoidsSurroundingTextQueries(client: IMKTextInput) -> Bool {
+        ContextDetector.shared.avoidsSurroundingTextQueries(bundleIdentifier: client.bundleIdentifier())
+    }
+
     private func precedingContext(client: Any?) -> String {
         guard let textInput = resolveClient(client) as? IMKTextInput else { return "" }
+        if avoidsSurroundingTextQueries(client: textInput) {
+            return PinyinContext.suffix(committedContext)
+        }
         let selection = textInput.selectedRange()
         guard selection.location != NSNotFound, selection.location > 0, selection.length == 0 else { return "" }
         // Ask for a small UTF-16 window. A host may decline this request.
@@ -1029,20 +1276,23 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     private func handleFlagsChanged(event: NSEvent, client: Any?) {
-        if event.keyCode == 57 {
-            let isCapsOn = event.modifierFlags.contains(.capsLock)
-            let changed = (isCapsOn != lastCapsLockOn)
+        let isCapsOn = event.modifierFlags.contains(.capsLock)
+        let capsChanged = (isCapsOn != lastCapsLockOn)
+        if event.keyCode == 57 || (event.keyCode == 0 && capsChanged) {
             lastCapsLockOn = isCapsOn
             shiftSoleModifier = false
             shiftPressKeyCode = 0
             let otherMods = event.modifierFlags.intersection([.shift, .command, .control, .option])
-            if changed && otherMods.isEmpty && AetherSettings.shared.capsLockSwitchMode == .toggleChineseEnglish {
+            if capsChanged && otherMods.isEmpty && AetherSettings.shared.capsLockSwitchMode == .toggleChineseEnglish {
                 toggleInputMode(client: client, showHUD: true)
             }
             return
         }
+        if capsChanged {
+            lastCapsLockOn = isCapsOn
+        }
 
-        let relevant = event.modifierFlags.intersection([.shift, .command, .control, .option, .capsLock])
+        let relevant = event.modifierFlags.intersection([.shift, .command, .control, .option])
         if relevant == [.shift] {
             if !shiftDisqualifiedUntilAllReleased && !shiftSoleModifier {
                 shiftPressTime = CACurrentMediaTime()
@@ -1052,15 +1302,14 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         } else if relevant.isEmpty {
             let duration = CACurrentMediaTime() - shiftPressTime
             var clickedDuringShift = false
-            if event.timestamp > 0 {
-                let elapsed = duration + 0.03
+            if event.timestamp > 0 && duration > 0 {
                 let leftAgo = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
                 let rightAgo = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .rightMouseDown)
-                clickedDuringShift = leftAgo < elapsed || rightAgo < elapsed
+                clickedDuringShift = (leftAgo > 0 && leftAgo < duration) || (rightAgo > 0 && rightAgo < duration)
             }
             if shiftSoleModifier && !shiftDisqualifiedUntilAllReleased && !clickedDuringShift
                 && isAllowedShiftKeyCode(shiftPressKeyCode)
-                && duration > 0.02 && duration < 0.35 {
+                && duration >= 0 && duration < 0.35 {
                 toggleInputMode(client: client, showHUD: true)
             }
             shiftSoleModifier = false
@@ -1203,8 +1452,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
     }
 
-    private func syncPassThroughContext(from event: NSEvent) {
-        let keyCode = event.keyCode
+    private func syncPassThroughContext(keyCode: UInt16, characters: String?) {
         if keyCode == 51 {
             lastLearnedCommits.removeAll()
             lastCommitWasSmartPunctuation = false
@@ -1224,7 +1472,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             committedContextEnd = nil
             return
         }
-        guard let chars = event.characters, !chars.isEmpty,
+        guard let chars = characters, !chars.isEmpty,
               !chars.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains),
               let last = chars.last else { return }
         if let scalar = last.unicodeScalars.first, (0xF700...0xF8FF).contains(scalar.value) {
@@ -1240,6 +1488,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
     private func effectivePrecedingContext(client: Any?) -> String {
         if let textInput = resolveClient(client) as? IMKTextInput {
+            if avoidsSurroundingTextQueries(client: textInput) {
+                return committedContext
+            }
             let selection = textInput.selectedRange()
             if selection.location == 0 {
                 if textInput.attributedSubstring(from: NSRange(location: 0, length: 0)) != nil {
@@ -1261,6 +1512,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
     private func effectivePrecedingChar(client: Any?) -> Character? {
         if let textInput = resolveClient(client) as? IMKTextInput {
+            if avoidsSurroundingTextQueries(client: textInput) {
+                return lastCommittedChar
+            }
             let selection = textInput.selectedRange()
             if selection.location == 0 {
                 if textInput.attributedSubstring(from: NSRange(location: 0, length: 0)) != nil {
@@ -1307,6 +1561,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private func shouldTriggerPairedForwardDelete(closeChar: Character, client: Any?) -> Bool {
         guard effectivePrecedingChar(client: client) != nil else { return false }
         if let textInput = resolveClient(client) as? IMKTextInput {
+            if avoidsSurroundingTextQueries(client: textInput) {
+                return true
+            }
             let selection = textInput.selectedRange()
             if selection.location != NSNotFound,
                let nextText = textInput.attributedSubstring(from: NSRange(location: selection.location, length: 1))?.string,
@@ -1366,13 +1623,19 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         var caretRect = NSRect.zero
         _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &caretRect)
         if !CandidateCaretGeometry.isUsable(caretRect) {
-            let marked = textInput.markedRange()
-            let selected = textInput.selectedRange()
-            let location = marked.location != NSNotFound ? marked.location : selected.location
-            if location != NSNotFound {
+            if avoidsSurroundingTextQueries(client: textInput) {
                 caretRect = textInput.firstRect(
-                    forCharacterRange: NSRange(location: location, length: 0), actualRange: nil
+                    forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil
                 )
+            } else {
+                let marked = textInput.markedRange()
+                let selected = textInput.selectedRange()
+                let location = marked.location != NSNotFound ? marked.location : selected.location
+                if location != NSNotFound {
+                    caretRect = textInput.firstRect(
+                        forCharacterRange: NSRange(location: location, length: 0), actualRange: nil
+                    )
+                }
             }
         }
         return CandidateCaretGeometry.isUsable(caretRect) ? caretRect : nil
@@ -1579,8 +1842,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     private func resolveClient(_ client: Any?) -> Any? {
-        if let c = client { return c }
-        return activeClient
+        client ?? activeClient ?? self.client()
     }
 
     private func commitWordToChar(useFirst: Bool, client: Any?) -> Bool {
@@ -1661,7 +1923,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             rawBuffer = String(rawBuffer.dropFirst(min(consumed, rawBuffer.count)))
             compositionCursor = buffer.count
             compositionGeneration += 1
-            lastCompositionCaretRect = queryHostCaretRect(client: targetClient)
+            lastCompositionCaretRect = nil
             onMainActor { CandidatePanelHolder.shared.resetAnchor() }
             updateCandidates(client: targetClient)
             return
@@ -1703,29 +1965,56 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         clearState()
     }
 
-    private func commitDirect(text: String, client: Any?, clearMarked: Bool = true) {
-        guard let textInput = resolveClient(client) as? IMKTextInput else { return }
-        if clearMarked && !buffer.isEmpty {
-            textInput.setMarkedText(
-                "",
-                selectionRange: NSRange(location: 0, length: 0),
-                replacementRange: NSRange(location: NSNotFound, length: 0)
-            )
+    private func markedAttributedString(for text: String) -> NSAttributedString {
+        let utf16Length = (text as NSString).length
+        let range = NSRange(location: 0, length: utf16Length)
+        var attrs: [NSAttributedString.Key: Any] = [:]
+        if server() != nil,
+           let tsmAttrs = mark(forStyle: Int(kTSMHiliteSelectedRawText), at: range) as? [NSAttributedString.Key: Any] {
+            attrs = tsmAttrs
         }
+        if attrs[.underlineStyle] == nil {
+            attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+        }
+        return NSAttributedString(string: text, attributes: attrs)
+    }
+
+    private func commitDirect(text: String, client: Any?) {
+        guard let textInput = resolveClient(client) as? IMKTextInput else { return }
+        if text.isEmpty {
+            if !buffer.isEmpty {
+                textInput.setMarkedText(
+                    NSAttributedString(string: ""),
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            }
+            return
+        }
+        // Per Apple IMKTextInput / NSTextInputClient protocol, insertText with
+        // replacementRange (NSNotFound, 0) atomically replaces active marked text.
+        // Calling setMarkedText("") beforehand causes hosts such as Microsoft Excel
+        // to exit cell edit mode and drop the subsequent insertText payload.
         textInput.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
         lastCommittedChar = text.last
         committedContext = String((committedContext + text).suffix(24))
-        let selection = textInput.selectedRange()
-        committedContextEnd = selection.location != NSNotFound && selection.location > 0 && selection.length == 0
-            ? selection.location : nil
+        if avoidsSurroundingTextQueries(client: textInput) {
+            committedContextEnd = nil
+        } else {
+            let selection = textInput.selectedRange()
+            committedContextEnd = selection.location != NSNotFound && selection.location > 0 && selection.length == 0
+                ? selection.location : nil
+        }
     }
 
     private func updateClientMarkedText(client: Any?) {
         guard let textInput = resolveClient(client) as? IMKTextInput else { return }
         let text = rawBuffer
+        let clampedCursor = min(max(0, compositionCursor), text.count)
+        let cursorUTF16 = (String(text.prefix(clampedCursor)) as NSString).length
         textInput.setMarkedText(
-            text,
-            selectionRange: NSRange(location: String(text.prefix(compositionCursor)).utf16.count, length: 0),
+            markedAttributedString(for: text),
+            selectionRange: NSRange(location: cursorUTF16, length: 0),
             replacementRange: NSRange(location: NSNotFound, length: 0)
         )
     }
@@ -1733,12 +2022,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     public func resetComposition(client: Any?) {
         if let textInput = resolveClient(client) as? IMKTextInput {
             textInput.setMarkedText(
-                "",
+                NSAttributedString(string: ""),
                 selectionRange: NSRange(location: 0, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
         }
-        cancelComposition()
         clearState()
     }
 
@@ -1878,8 +2166,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
     }
 
-    private func handleToolboxKeyEvent(_ event: NSEvent, bareModifiers: NSEvent.ModifierFlags) -> Bool {
-        switch event.keyCode {
+    private func handleToolboxKeyEvent(keyCode: UInt16, characters: String?, bareModifiers: NSEvent.ModifierFlags) -> Bool {
+        switch keyCode {
         case 53: // Esc
             onMainActorSync {
                 ToolboxPanelHolder.shared.dismiss()
@@ -1899,8 +2187,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             }
             return true
         case 48: // Tab -> cycle .snippets / .clipboard / .symbols
-            let reverse = (bareModifiers == [.shift])
-            guard bareModifiers.isEmpty || reverse else { return false }
+            let reverse = (bareModifiers == [.shift]) || (characters == "\u{19}" && bareModifiers.isEmpty)
+            guard bareModifiers.isEmpty || bareModifiers == [.shift] else { return false }
             onMainActorSync {
                 let tabs = ToolboxTab.allCases
                 let state = ToolboxPanelHolder.shared.state
@@ -1926,7 +2214,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return true
         default:
             if bareModifiers.isEmpty,
-               let ch = event.characters?.first,
+               let ch = characters?.first,
                let digit = ch.wholeNumberValue,
                (1...9).contains(digit) {
                 onMainActorSync {
