@@ -140,3 +140,16 @@ xcodebuild -project AetherKey.xcodeproj -scheme AetherSetup -configuration Relea
 ### 安装指纹持久化与自动切换稳定性修复（2.0.2）
 
 - 修复主程序内 `UserDefaults(suiteName:)` 与当前 `CFBundleIdentifier` 相同返回 `nil` 导致安装包指纹未持久化、日常重启误触发系统输入法进程刷新的问题，并延长 `TIS` 启用后的自动切入等待窗口，保证安装/升级后直接自动切回 `AetherKey 拼音`。
+
+### 矢量化图标、原生菜单融合与 Excel / 远程桌面兼容（2.0.3–2.0.5）
+
+- **2.0.3–2.0.4**：全新「动感流线 A」纯矢量 `menubar.pdf` 图标；全部菜单与同步入口原生并入系统输入法下拉列表，移除冗余独立状态栏图标并停用破坏性 `TISDisableInputSource` 周期。
+- **2.0.5**：修复 Microsoft Excel 就绪态单元格与 WPS / Office 选字上屏被吞问题（按 IMK 协议原子替换预编辑文本与跳过不安全选区查询），并兼容 ToDesk、向日葵、屏幕共享、VNC、RustDesk 等远程桌面零键码与状态切换。
+
+### 3.0.0 大版本升级：全场景无界输入与全维度宿主兼容引擎
+
+- **10 类宿主兼容性画像（`HostCompatibilityProfile`）**：在 `ContextDetector` 中建立声明式宿主兼容画像，覆盖 Native Cocoa、Office / WPS / Numbers 电子表格、浏览器与 Electron / 微信 / 飞书 / 钉钉 / Slack / Notion / Figma、终端与代码编辑器（含 Antigravity）、Java / JetBrains IDEs、Spotlight / Raycast / Alfred 系统浮层、远程桌面与虚拟机（Parallels / VMware / UTM / RDP / ToDesk / RustDesk 等）及自绘/安全输入框。详见 [docs/ROADMAP_3.0.md](docs/ROADMAP_3.0.md)。
+- **多控制器隔离与安全密码框保护**：`SmartPunctuation` 支持控制器实例级独立状态机与全局重置代际同步；共享 `CandidatePanel` / `ToolboxPanel` 实施活跃控制器所有权守卫；接入 `IsSecureEventInputEnabled()` 在密码输入框自动透传按键且绝不写入词库。
+- **零漏键组合管线与协议全对等**：修复 `commitComposition(_:)` 调用非正式协议 `super` 触发未识别选择器崩溃的问题并改为完整循环排空；补全 `inputText(_:client:)` 与 `didCommand(by:client:)` 翻页、以词定字、分号次选及混合串 `"a好"` 吞字修复；实现 `mouseDown(onCharacterIndex:...)` 鼠标点选拼音光标定位；精确分流 `Option`/Meta 快捷键、小键盘及 `0xF700–0xF8FF` 功能键；修复中英混输大小写覆盖重复候选词条问题。
+- **通用光标归一化与浮层层级抬升**：支持零高度光标矩形归一化、`firstRect({0, 0})` 终极兜底、Web/Electron 异步 `0.02s`/`0.08s` 重锚，以及系统浮层下候选框/工具箱/状态胶囊层级自动抬升与强制前置。
+- **全场景测试与 700 步 Fuzz 压测**：`Tests/UniversalCompatibilityTests.swift` 新增 19 项真实宿主模拟与不变量压力测试，全量 135 项测试（3 个测试套件）零失败通过。
