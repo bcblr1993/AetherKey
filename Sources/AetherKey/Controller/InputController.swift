@@ -144,7 +144,6 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         if !buffer.isEmpty {
             commitRaw(client: sender)
         }
-        super.commitComposition(sender)
     }
 
     public override func menu() -> NSMenu! {
