@@ -61,9 +61,12 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private var committedContextEnd: Int?
     private var lastCompositionCaretRect: NSRect?
     private var compositionGeneration: Int = 0
+    private let punctuation = SmartPunctuation()
 
     internal var caretBacktrackHandler: (() -> Bool)? = nil
     internal var forwardDeleteHandler: (() -> Bool)? = nil
+    internal var frontmostBundleIdentifierProvider: (() -> String?)? = nil
+    internal var isSecureEventInputProvider: () -> Bool = { IsSecureEventInputEnabled() }
 
     private static let manualModeLock = NSLock()
     nonisolated(unsafe) private static var manualModeOverrides: [String: InputMode] = [:]
@@ -76,8 +79,12 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
     public override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        let clientChanged = activeClient !== (sender as AnyObject?)
         self.activeClient = sender as AnyObject?
         onMainActor { Self.currentActive = self }
+        if clientChanged && !buffer.isEmpty {
+            clearState()
+        }
         shiftPressTime = 0
         shiftSoleModifier = false
         shiftDisqualifiedUntilAllReleased = false
@@ -87,7 +94,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         if let overridden = Self.savedManualMode(for: sender) {
             inputMode = overridden
         } else {
-            let bundleId = (sender as? IMKTextInput)?.bundleIdentifier()
+            let bundleId = effectiveBundleIdentifier(from: sender)
             inputMode = ContextDetector.shared.resolvedDefaultMode(for: bundleId, settings: AetherSettings.shared)
         }
     }
@@ -104,12 +111,16 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         lastLearnedCommits.removeAll()
         lastCommitWasSmartPunctuation = false
         lastAutoPairedCloseChar = nil
-        SmartPunctuation.shared.resetState()
+        punctuation.resetState()
         onMainActor { [weak self] in
-            if let self, Self.currentActive === self {
+            guard let self else { return }
+            let isCurrentOrNone = (Self.currentActive === self || Self.currentActive == nil)
+            if Self.currentActive === self {
                 Self.currentActive = nil
             }
-            ToolboxPanelHolder.shared.dismiss()
+            if isCurrentOrNone {
+                ToolboxPanelHolder.shared.dismiss()
+            }
         }
         if !buffer.isEmpty {
             resetComposition(client: sender)
@@ -120,8 +131,18 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     public override func commitComposition(_ sender: Any!) {
-        if !buffer.isEmpty {
+        var iterations = 0
+        while !buffer.isEmpty && iterations < 32 {
+            iterations += 1
+            let prevCount = buffer.count
             commitCurrentSelection(client: sender)
+            if !buffer.isEmpty && buffer.count >= prevCount {
+                commitRaw(client: sender)
+                break
+            }
+        }
+        if !buffer.isEmpty {
+            commitRaw(client: sender)
         }
         super.commitComposition(sender)
     }
@@ -539,6 +560,21 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         return event.keyCode
     }
 
+    private static let numpadKeyCodes: Set<UInt16> = [65, 67, 69, 75, 78, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 92]
+    private static let numpadOperatorKeyCodes: Set<UInt16> = [65, 67, 69, 75, 78, 81]
+
+    private static func isPrivateUseFunctionKey(_ text: String) -> Bool {
+        let scalars = text.unicodeScalars
+        return !scalars.isEmpty && scalars.allSatisfy { (0xF700...0xF8FF).contains($0.value) }
+    }
+
+    private static func isValidSelectionRange(_ selection: NSRange) -> Bool {
+        selection.location != NSNotFound
+            && selection.location >= 0
+            && selection.location < 10_000_000
+            && selection.length >= 0
+    }
+
     // MARK: - Synchronous Event Interception
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event else { return false }
@@ -560,6 +596,14 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
         // Do not clear auto-paired state or intercept synthetic cursor-backtrack / forward-delete events
         if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Self.syntheticEventTag {
+            return false
+        }
+
+        // Never intercept or learn while Secure Event Input (password fields, auth prompts) is active.
+        if isSecureEventInputProvider() {
+            if !buffer.isEmpty {
+                resetComposition(client: sender)
+            }
             return false
         }
 
@@ -649,6 +693,44 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return false
         }
 
+        // Option / Meta shortcuts: preserve only AetherKey's own Option shortcuts during composition
+        if flags.contains(.option) {
+            if !buffer.isEmpty {
+                switch keyCode {
+                case 51: // Option + Delete -> delete previous syllable
+                    let start = previousSyllableBoundary()
+                    if start < compositionCursor {
+                        replaceComposition(start..<compositionCursor, with: "")
+                        if buffer.isEmpty {
+                            resetComposition(client: sender)
+                        } else {
+                            updateCandidates(client: sender)
+                        }
+                    }
+                    return true
+                case 123: // Option + Left -> previous syllable boundary
+                    compositionCursor = previousSyllableBoundary()
+                    updateClientMarkedText(client: sender); renderPanel(client: sender)
+                    return true
+                case 124: // Option + Right -> next syllable boundary
+                    compositionCursor = nextSyllableBoundary()
+                    updateClientMarkedText(client: sender); renderPanel(client: sender)
+                    return true
+                case 48: // Option + Tab -> toggle scroll / paging view mode
+                    toggleViewMode(client: sender)
+                    return true
+                default:
+                    commitRaw(client: sender)
+                    return false
+                }
+            } else {
+                if keyCode == 51 {
+                    clearPassThroughTracking()
+                }
+                return false
+            }
+        }
+
         // Intercept navigation/commit keys while floating ToolboxPanel is visible and composition buffer is empty
         if buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible }) {
             if handleToolboxKeyEvent(keyCode: keyCode, characters: resolvedChars, bareModifiers: bareModifiers) {
@@ -668,7 +750,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             switch keyCode {
             // Backspace / Delete
             case 51:
-                let start = flags.contains(.option) ? previousSyllableBoundary() : max(0, compositionCursor - 1)
+                let start = max(0, compositionCursor - 1)
                 guard start < compositionCursor else { return true }
                 replaceComposition(start..<compositionCursor, with: "")
                 if buffer.isEmpty {
@@ -719,18 +801,18 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 return true
 
             // Left Arrow / Right Arrow
-            case 123 where AetherSettings.shared.isFourArrowSelectionEnabled && !flags.contains(.option):
+            case 123 where AetherSettings.shared.isFourArrowSelectionEnabled:
                 moveSelection(delta: -1, client: sender)
                 return true
-            case 124 where AetherSettings.shared.isFourArrowSelectionEnabled && !flags.contains(.option):
+            case 124 where AetherSettings.shared.isFourArrowSelectionEnabled:
                 moveSelection(delta: 1, client: sender)
                 return true
             case 123:
-                compositionCursor = flags.contains(.option) ? previousSyllableBoundary() : max(0, compositionCursor - 1)
+                compositionCursor = max(0, compositionCursor - 1)
                 updateClientMarkedText(client: sender); renderPanel(client: sender)
                 return true
             case 124:
-                compositionCursor = flags.contains(.option) ? nextSyllableBoundary() : min(buffer.count, compositionCursor + 1)
+                compositionCursor = min(buffer.count, compositionCursor + 1)
                 updateClientMarkedText(client: sender); renderPanel(client: sender)
                 return true
 
@@ -776,11 +858,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
             // Tab key (48): Sogou-style 卷轴 / 翻页模式切换 与 候选词流转
             case 48:
-                if flags.contains(.option) {
-                    // Option + Tab: Toggle between 卷轴 (scroll) and 翻页 (paging) modes
-                    toggleViewMode(client: sender)
-                    return true
-                } else if flags.contains(.shift) || resolvedChars == "\u{19}" {
+                if flags.contains(.shift) || resolvedChars == "\u{19}" {
                     // Shift + Tab: Move selection backwards
                     moveSelection(delta: -1, client: sender)
                     return true
@@ -803,7 +881,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 }
                 lastLearnedCommits.removeAll()
                 if lastCommitWasSmartPunctuation {
-                    SmartPunctuation.shared.rollbackLastQuoteIfNeeded()
+                    punctuation.rollbackLastQuoteIfNeeded()
                     lastCommitWasSmartPunctuation = false
                 }
                 if let closeChar = lastAutoPairedCloseChar {
@@ -820,12 +898,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 return false
             }
             if [123, 124, 125, 126, 115, 119, 116, 121, 36, 76].contains(keyCode) {
-                lastLearnedCommits.removeAll()
-                lastCommitWasSmartPunctuation = false
-                lastAutoPairedCloseChar = nil
-                lastCommittedChar = nil
-                committedContext = ""
-                committedContextEnd = nil
+                clearPassThroughTracking()
                 return false
             }
         }
@@ -836,31 +909,27 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         if buffer.isEmpty {
+            if Self.numpadKeyCodes.contains(keyCode) {
+                syncPassThroughContext(keyCode: keyCode, characters: characters)
+                return false
+            }
+
             if let firstChar = characters.first, firstChar.isASCII && firstChar.isLetter {
                 // Uppercase ASCII letters (Shift+Letter or CapsLock) pass through directly in Chinese mode
                 if firstChar.isUppercase {
-                    let preceding = effectivePrecedingChar(client: sender)
-                    let formatted = AetherSettings.shared.isPanguSpacingEnabled
-                        ? PanguSpacing.shared.formatCommitText(preceding: preceding, committing: characters)
-                        : characters
-                    lastLearnedCommits.removeAll()
-                    lastCommitWasSmartPunctuation = false
-                    commitDirect(text: formatted, client: sender)
+                    commitUppercasePassThrough(characters, client: sender)
                     return true
                 }
 
                 // Lowercase 'a'...'z' or 'v' -> Begin composition
-                insertComposition(characters.lowercased(), client: sender)
-                originalFullBuffer = buffer
-                partialComposedText = ""
-                updateCandidates(client: sender)
+                beginComposition(with: characters, client: sender)
                 return true
             }
 
             // Check Smart Punctuation in Chinese mode
             if inputMode == .chinese,
                let firstChar = characters.first,
-               SmartPunctuation.shared.isPunctuation(firstChar) {
+               punctuation.isPunctuation(firstChar) {
                 commitSmartPunctuation(firstChar, client: sender)
                 return true
             }
@@ -872,80 +941,69 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return false
         }
 
-        // Numeric selection keys 1 - 9
-        if let char = characters.first, char.isNumber, let digit = char.wholeNumberValue, digit >= 1 && digit <= 9 {
-            let isMacroKeyword = VModeCalculator.isMacroKeywordMode(buffer)
-            // In v-mode math/RMB expressions, digits are part of the expression;
-            // in macro keyword mode (e.g. vdate, vnow, varrow), 1-9 select candidates directly.
-            if (isCalculatorComposition || (buffer == "v" && compositionScheme != .wubi86)) && !isMacroKeyword {
-                insertComposition(String(char), client: sender)
-                updateCandidates(client: sender)
-                return true
-            }
-
-            let pageCandidates = candidatesForCurrentPage()
-            let targetIdx = digit - 1
-            if targetIdx < pageCandidates.count {
-                commitCandidate(pageCandidates[targetIdx], client: sender)
-                return true
-            }
-            if isMacroKeyword {
-                return true
-            }
-        }
-
-        // If in v-mode and '0' is typed
-        if (isCalculatorComposition || (buffer == "v" && compositionScheme != .wubi86)),
-           let char = characters.first, char == "0" {
-            if !VModeCalculator.isMacroKeywordMode(buffer) {
-                insertComposition(String(char), client: sender)
-                updateCandidates(client: sender)
-            }
+        if Self.isPrivateUseFunctionKey(characters) {
             return true
         }
 
-        // Character appending: ASCII letters (preserving original case in rawBuffer), math operators, or apostrophe
-        if let firstChar = characters.first {
-            if (firstChar == ";" && schemeUsesSemicolonFinal && acceptsSemicolonFinal)
-                || (firstChar.isASCII && firstChar.isLetter)
-                || (firstChar == "'" && (compositionScheme != .wubi86 || buffer.hasPrefix("z")))
-                || (isCalculatorComposition && !VModeCalculator.isMacroKeywordMode(buffer) && "+-*/.()^%".contains(firstChar)) {
-                appendCode(characters, client: sender)
-                if partialComposedText.isEmpty {
-                    originalFullBuffer = buffer
-                }
-                updateCandidates(client: sender)
-                return true
-            }
-
-            // Punctuation typed during composition: commit candidate first, then punctuation
-            if SmartPunctuation.shared.isPunctuation(firstChar) {
-                commitCurrentSelection(client: sender)
-                commitSmartPunctuation(firstChar, client: sender)
-                return true
-            }
-
-            // Non-ASCII text (e.g. injected directly by a remote desktop client's local IME):
-            // commit current composition and let the injected character pass through untouched.
-            if !firstChar.isASCII,
-               !characters.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
-                commitCurrentSelection(client: sender)
-                return false
-            }
+        switch handleCompositionCharacterInput(
+            characters,
+            allowBarePrintableFallback: bareModifiers.subtracting([.shift]).isEmpty,
+            isNumpadOperator: Self.numpadOperatorKeyCodes.contains(keyCode),
+            client: sender
+        ) {
+        case .consumed:
+            return true
+        case .passThrough, .unhandled:
+            return false
         }
-
-        return false
     }
 
     // MARK: - Keybinding Command & Text Stream Fallbacks
     public override func didCommand(by aSelector: Selector!, client sender: Any!) -> Bool {
         self.activeClient = sender as AnyObject?
         onMainActor { Self.currentActive = self }
-        guard !buffer.isEmpty, let aSelector else { return false }
+        if isSecureEventInputProvider() {
+            if !buffer.isEmpty {
+                resetComposition(client: sender)
+            }
+            return false
+        }
+        guard let aSelector else { return false }
+
+        if buffer.isEmpty {
+            guard onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible }) else { return false }
+            switch aSelector {
+            case #selector(NSResponder.cancelOperation(_:)):
+                return handleToolboxKeyEvent(keyCode: 53, characters: nil, bareModifiers: [])
+            case #selector(NSResponder.moveUp(_:)):
+                return handleToolboxKeyEvent(keyCode: 126, characters: nil, bareModifiers: [])
+            case #selector(NSResponder.moveDown(_:)):
+                return handleToolboxKeyEvent(keyCode: 125, characters: nil, bareModifiers: [])
+            case #selector(NSResponder.insertNewline(_:)),
+                 #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+                return handleToolboxKeyEvent(keyCode: 36, characters: nil, bareModifiers: [])
+            case #selector(NSResponder.insertTab(_:)):
+                return handleToolboxKeyEvent(keyCode: 48, characters: nil, bareModifiers: [])
+            case #selector(NSResponder.insertBacktab(_:)):
+                return handleToolboxKeyEvent(keyCode: 48, characters: "\u{19}", bareModifiers: [.shift])
+            default:
+                return false
+            }
+        }
 
         switch aSelector {
         case #selector(NSResponder.deleteBackward(_:)):
             let start = max(0, compositionCursor - 1)
+            guard start < compositionCursor else { return true }
+            replaceComposition(start..<compositionCursor, with: "")
+            if buffer.isEmpty {
+                resetComposition(client: sender)
+            } else {
+                updateCandidates(client: sender)
+            }
+            return true
+        case #selector(NSResponder.deleteWordBackward(_:)):
+            let start = previousSyllableBoundary()
             guard start < compositionCursor else { return true }
             replaceComposition(start..<compositionCursor, with: "")
             if buffer.isEmpty {
@@ -993,24 +1051,36 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 updateClientMarkedText(client: sender); renderPanel(client: sender)
             }
             return true
+        case #selector(NSResponder.moveWordLeft(_:)):
+            compositionCursor = previousSyllableBoundary()
+            updateClientMarkedText(client: sender); renderPanel(client: sender)
+            return true
+        case #selector(NSResponder.moveWordRight(_:)):
+            compositionCursor = nextSyllableBoundary()
+            updateClientMarkedText(client: sender); renderPanel(client: sender)
+            return true
         case #selector(NSResponder.insertTab(_:)):
             moveSelection(delta: 1, client: sender)
             return true
         case #selector(NSResponder.insertBacktab(_:)):
             moveSelection(delta: -1, client: sender)
             return true
-        case #selector(NSResponder.moveToBeginningOfLine(_:)):
+        case #selector(NSResponder.moveToBeginningOfLine(_:)),
+             #selector(NSResponder.moveToBeginningOfDocument(_:)):
             compositionCursor = 0
             updateClientMarkedText(client: sender); renderPanel(client: sender)
             return true
-        case #selector(NSResponder.moveToEndOfLine(_:)):
+        case #selector(NSResponder.moveToEndOfLine(_:)),
+             #selector(NSResponder.moveToEndOfDocument(_:)):
             compositionCursor = buffer.count
             updateClientMarkedText(client: sender); renderPanel(client: sender)
             return true
-        case #selector(NSResponder.pageUp(_:)):
+        case #selector(NSResponder.pageUp(_:)),
+             #selector(NSResponder.scrollPageUp(_:)):
             flipPage(delta: -1, client: sender)
             return true
-        case #selector(NSResponder.pageDown(_:)):
+        case #selector(NSResponder.pageDown(_:)),
+             #selector(NSResponder.scrollPageDown(_:)):
             flipPage(delta: 1, client: sender)
             return true
         default:
@@ -1018,59 +1088,95 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
     }
 
+    public override func mouseDown(
+        onCharacterIndex index: Int,
+        coordinate point: NSPoint,
+        withModifier flags: Int,
+        continueTracking keepTracking: UnsafeMutablePointer<ObjCBool>!,
+        client sender: Any!
+    ) -> Bool {
+        self.activeClient = sender as AnyObject?
+        onMainActor { Self.currentActive = self }
+        guard !buffer.isEmpty else { return false }
+        let clamped = max(0, min(index, buffer.count))
+        compositionCursor = clamped
+        updateClientMarkedText(client: sender)
+        renderPanel(client: sender)
+        keepTracking?.pointee = false
+        return true
+    }
+
     // MARK: - Text Stream Fallback for Standard Text Fields
     public override func inputText(_ string: String!, client sender: Any!) -> Bool {
         guard let string = string, !string.isEmpty else { return false }
         self.activeClient = sender as AnyObject?
         onMainActor { Self.currentActive = self }
+        if isSecureEventInputProvider() {
+            if !buffer.isEmpty {
+                resetComposition(client: sender)
+            }
+            return false
+        }
         synchronizeManualMode(client: sender)
 
-        if inputMode == .english && buffer.isEmpty {
+        let toolboxVisibleAtStart = buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible })
+        if inputMode == .english && buffer.isEmpty && !toolboxVisibleAtStart {
             let visible = string.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
             if !visible.isEmpty {
                 let visibleStr = String(String.UnicodeScalarView(visible))
-                lastLearnedCommits.removeAll()
-                lastCommitWasSmartPunctuation = false
-                lastAutoPairedCloseChar = nil
-                lastCommittedChar = visibleStr.last
-                committedContext = String((committedContext + visibleStr).suffix(24))
-                committedContextEnd = nil
+                recordPassThroughText(visibleStr)
             }
             return false
         }
 
         var handled = false
         for char in string {
-            let lowerChar = Character(char.lowercased())
+            let charStr = String(char)
             if buffer.isEmpty {
+                if onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible }),
+                   handleToolboxTextCharacter(char) {
+                    handled = true
+                    continue
+                }
+                if inputMode == .english {
+                    if !char.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
+                        if handled {
+                            clearPassThroughTracking()
+                            commitDirect(text: charStr, client: sender)
+                        } else {
+                            recordPassThroughText(charStr)
+                        }
+                    }
+                    continue
+                }
                 if char.isASCII && char.isLetter {
                     lastAutoPairedCloseChar = nil
                     if char.isUppercase {
-                        let preceding = effectivePrecedingChar(client: sender)
-                        let formatted = AetherSettings.shared.isPanguSpacingEnabled
-                            ? PanguSpacing.shared.formatCommitText(preceding: preceding, committing: String(char))
-                            : String(char)
-                        lastLearnedCommits.removeAll()
-                        lastCommitWasSmartPunctuation = false
-                        commitDirect(text: formatted, client: sender)
-                        handled = true
+                        commitUppercasePassThrough(charStr, client: sender)
                     } else {
-                        insertComposition(String(lowerChar), client: sender)
-                        originalFullBuffer = buffer
-                        partialComposedText = ""
-                        updateCandidates(client: sender)
-                        handled = true
+                        beginComposition(with: charStr, client: sender)
                     }
-                } else if inputMode == .chinese && SmartPunctuation.shared.isPunctuation(char) {
+                    handled = true
+                } else if inputMode == .chinese && punctuation.isPunctuation(char) {
                     commitSmartPunctuation(char, client: sender)
                     handled = true
-                } else if !char.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
-                    lastLearnedCommits.removeAll()
-                    lastCommitWasSmartPunctuation = false
-                    lastAutoPairedCloseChar = nil
-                    lastCommittedChar = char
-                    committedContext = String((committedContext + String(char)).suffix(24))
-                    committedContextEnd = nil
+                } else if !Self.isPrivateUseFunctionKey(charStr),
+                          !char.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
+                    if handled {
+                        let targetClient = resolveClient(sender)
+                        let formatted = (!char.isASCII && AetherSettings.shared.isPanguSpacingEnabled)
+                            ? PanguSpacing.shared.formatCommitText(
+                                preceding: effectivePrecedingChar(client: targetClient),
+                                committing: charStr
+                            )
+                            : charStr
+                        lastLearnedCommits.removeAll()
+                        lastCommitWasSmartPunctuation = false
+                        lastAutoPairedCloseChar = nil
+                        commitDirect(text: formatted, client: targetClient)
+                    } else {
+                        recordPassThroughText(charStr)
+                    }
                 }
             } else {
                 if char == "\u{7F}" || char == "\u{08}" {
@@ -1090,65 +1196,261 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 } else if char == " " {
                     commitCurrentSelection(client: sender)
                     handled = true
-                } else if char == "\n" || char == "\r" {
+                } else if char == "\n" || char == "\r" || char == "\u{03}" {
                     commitRaw(client: sender)
                     handled = true
-                } else if (isCalculatorComposition || (buffer == "v" && compositionScheme != .wubi86))
-                            && !VModeCalculator.isMacroKeywordMode(buffer)
-                            && (char.isNumber || "+-*/.()^%".contains(char)) {
-                    insertComposition(String(char), client: sender)
-                    updateCandidates(client: sender)
+                } else if char == "\t" {
+                    moveSelection(delta: 1, client: sender)
                     handled = true
-                } else if let digit = char.wholeNumberValue, digit >= 1 && digit <= 9 {
-                    let pageCandidates = candidatesForCurrentPage()
-                    let targetIdx = digit - 1
-                    if targetIdx < pageCandidates.count {
-                        commitCandidate(pageCandidates[targetIdx], client: sender)
-                        handled = true
-                    } else if VModeCalculator.isMacroKeywordMode(buffer) {
-                        handled = true
+                } else if char == "\u{19}" {
+                    moveSelection(delta: -1, client: sender)
+                    handled = true
+                } else if !isCalculatorComposition && char == "-" {
+                    flipPage(delta: -1, client: sender)
+                    handled = true
+                } else if !isCalculatorComposition && char == "=" {
+                    flipPage(delta: 1, client: sender)
+                    handled = true
+                } else if !isCalculatorComposition && AetherSettings.shared.isCommaPeriodPagingEnabled && char == "," {
+                    flipPage(delta: -1, client: sender)
+                    handled = true
+                } else if !isCalculatorComposition && AetherSettings.shared.isCommaPeriodPagingEnabled && char == "." {
+                    flipPage(delta: 1, client: sender)
+                    handled = true
+                } else if !isCalculatorComposition && (char == "[" || char == "]") {
+                    let useFirst = (char == "[")
+                    if !(AetherSettings.shared.bracketKeyBehavior == .wordToChar
+                         && commitWordToChar(useFirst: useFirst, client: sender)) {
+                        flipPage(delta: useFirst ? -1 : 1, client: sender)
                     }
-                } else if VModeCalculator.isMacroKeywordMode(buffer) && char.isNumber {
                     handled = true
-                } else if (char == ";" && schemeUsesSemicolonFinal && acceptsSemicolonFinal)
-                            || (lowerChar.isASCII && lowerChar.isLetter)
-                            || (lowerChar == "'" && (compositionScheme != .wubi86 || buffer.hasPrefix("z"))) {
-                    appendCode(String(char), client: sender)
-                    if partialComposedText.isEmpty {
-                        originalFullBuffer = buffer
+                } else if !isCalculatorComposition
+                            && AetherSettings.shared.isSemicolonSecondCandidateEnabled
+                            && !(schemeUsesSemicolonFinal && acceptsSemicolonFinal)
+                            && char == ";",
+                          candidatesForCurrentPage().count >= 2 {
+                    commitCandidate(candidatesForCurrentPage()[1], client: sender)
+                    handled = true
+                } else if Self.isPrivateUseFunctionKey(charStr) {
+                    handled = true
+                } else {
+                    switch handleCompositionCharacterInput(
+                        charStr,
+                        allowBarePrintableFallback: true,
+                        isNumpadOperator: false,
+                        client: sender
+                    ) {
+                    case .consumed:
+                        handled = true
+                    case .passThrough:
+                        if handled {
+                            let targetClient = resolveClient(sender)
+                            let formatted = AetherSettings.shared.isPanguSpacingEnabled
+                                ? PanguSpacing.shared.formatCommitText(
+                                    preceding: effectivePrecedingChar(client: targetClient),
+                                    committing: charStr
+                                )
+                                : charStr
+                            lastLearnedCommits.removeAll()
+                            lastCommitWasSmartPunctuation = false
+                            lastAutoPairedCloseChar = nil
+                            commitDirect(text: formatted, client: targetClient)
+                        } else {
+                            recordPassThroughText(charStr)
+                        }
+                    case .unhandled:
+                        break
                     }
-                    updateCandidates(client: sender)
-                    handled = true
-                } else if SmartPunctuation.shared.isPunctuation(char) {
-                    commitCurrentSelection(client: sender)
-                    commitSmartPunctuation(char, client: sender)
-                    handled = true
-                } else if !char.isASCII,
-                          !char.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
-                    commitCurrentSelection(client: sender)
                 }
             }
         }
         return handled
     }
 
+    private enum CompositionCharOutcome {
+        case consumed
+        case passThrough
+        case unhandled
+    }
+
+    private func handleCompositionCharacterInput(
+        _ characters: String,
+        allowBarePrintableFallback: Bool,
+        isNumpadOperator: Bool,
+        client: Any?
+    ) -> CompositionCharOutcome {
+        guard let firstChar = characters.first else { return .unhandled }
+
+        let isVModeMath = (isCalculatorComposition || (buffer == "v" && compositionScheme != .wubi86))
+            && !VModeCalculator.isMacroKeywordMode(buffer)
+
+        // Numeric selection keys 1 - 9
+        if firstChar.isNumber, let digit = firstChar.wholeNumberValue, (1...9).contains(digit) {
+            if isVModeMath {
+                insertComposition(String(firstChar), client: client)
+                updateCandidates(client: client)
+                return .consumed
+            }
+            let pageCandidates = candidatesForCurrentPage()
+            let targetIdx = digit - 1
+            if targetIdx < pageCandidates.count {
+                commitCandidate(pageCandidates[targetIdx], client: client)
+            }
+            return .consumed
+        }
+
+        // '0' key: math expression in v-mode, otherwise commit selection + '0'
+        if firstChar == "0" {
+            if isCalculatorComposition || (buffer == "v" && compositionScheme != .wubi86) {
+                if !VModeCalculator.isMacroKeywordMode(buffer) {
+                    insertComposition("0", client: client)
+                    updateCandidates(client: client)
+                }
+            } else {
+                commitSelectionAndDirectText("0", client: client)
+            }
+            return .consumed
+        }
+
+        // Character appending: ASCII letters (preserving original case in rawBuffer), math operators, or apostrophe
+        if (firstChar == ";" && schemeUsesSemicolonFinal && acceptsSemicolonFinal)
+            || (firstChar.isASCII && firstChar.isLetter)
+            || (firstChar == "'" && (compositionScheme != .wubi86 || buffer.hasPrefix("z")))
+            || (isCalculatorComposition && !VModeCalculator.isMacroKeywordMode(buffer) && "+-*/.()^%".contains(firstChar)) {
+            appendCode(characters, client: client)
+            if partialComposedText.isEmpty {
+                originalFullBuffer = buffer
+            }
+            updateCandidates(client: client)
+            return .consumed
+        }
+
+        // Numpad operators outside v-mode math commit selection and emit half-width ASCII
+        if isNumpadOperator {
+            commitSelectionAndDirectText(characters, client: client)
+            return .consumed
+        }
+
+        // Punctuation typed during composition: commit candidate first, then punctuation
+        if punctuation.isPunctuation(firstChar) {
+            commitCurrentSelection(client: client)
+            commitSmartPunctuation(firstChar, client: client)
+            return .consumed
+        }
+
+        // Zero-leakage for any other printable ASCII character
+        if allowBarePrintableFallback,
+           firstChar.isASCII,
+           !characters.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
+            commitSelectionAndDirectText(characters, client: client)
+            return .consumed
+        }
+
+        // Non-ASCII text (e.g. injected directly by a remote desktop client's local IME):
+        // commit current composition and let the injected character pass through untouched.
+        if !firstChar.isASCII,
+           !Self.isPrivateUseFunctionKey(characters),
+           !characters.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
+            commitCurrentSelection(client: client)
+            return .passThrough
+        }
+
+        return .unhandled
+    }
+
+    private func handleToolboxTextCharacter(_ char: Character) -> Bool {
+        switch char {
+        case "\u{1B}":
+            return handleToolboxKeyEvent(keyCode: 53, characters: String(char), bareModifiers: [])
+        case "\r", "\n", "\u{03}":
+            return handleToolboxKeyEvent(keyCode: 36, characters: String(char), bareModifiers: [])
+        case " ":
+            return handleToolboxKeyEvent(keyCode: 49, characters: String(char), bareModifiers: [])
+        case "\t":
+            return handleToolboxKeyEvent(keyCode: 48, characters: String(char), bareModifiers: [])
+        case "\u{19}":
+            return handleToolboxKeyEvent(keyCode: 48, characters: String(char), bareModifiers: [.shift])
+        case "\u{F700}":
+            return handleToolboxKeyEvent(keyCode: 126, characters: String(char), bareModifiers: [])
+        case "\u{F701}":
+            return handleToolboxKeyEvent(keyCode: 125, characters: String(char), bareModifiers: [])
+        default:
+            if let digit = char.wholeNumberValue, (1...9).contains(digit) {
+                return handleToolboxKeyEvent(keyCode: 0, characters: String(char), bareModifiers: [])
+            }
+            return false
+        }
+    }
+
+    private func clearPassThroughTracking() {
+        lastLearnedCommits.removeAll()
+        lastCommitWasSmartPunctuation = false
+        lastAutoPairedCloseChar = nil
+        lastCommittedChar = nil
+        committedContext = ""
+        committedContextEnd = nil
+    }
+
+    private func recordPassThroughText(_ text: String) {
+        guard let last = text.last else { return }
+        lastLearnedCommits.removeAll()
+        lastCommitWasSmartPunctuation = false
+        lastAutoPairedCloseChar = nil
+        lastCommittedChar = last
+        committedContext = String((committedContext + text).suffix(24))
+        committedContextEnd = nil
+    }
+
+    private func commitUppercasePassThrough(_ text: String, client: Any?) {
+        let targetClient = resolveClient(client)
+        let preceding = effectivePrecedingChar(client: targetClient)
+        let formatted = AetherSettings.shared.isPanguSpacingEnabled
+            ? PanguSpacing.shared.formatCommitText(preceding: preceding, committing: text)
+            : text
+        lastLearnedCommits.removeAll()
+        lastCommitWasSmartPunctuation = false
+        lastAutoPairedCloseChar = nil
+        commitDirect(text: formatted, client: targetClient)
+    }
+
+    private func beginComposition(with text: String, client: Any?) {
+        insertComposition(text.lowercased(), client: client)
+        originalFullBuffer = buffer
+        partialComposedText = ""
+        updateCandidates(client: client)
+    }
+
+    private func commitSelectionAndDirectText(_ text: String, client: Any?) {
+        commitCurrentSelection(client: client)
+        lastLearnedCommits.removeAll()
+        lastCommitWasSmartPunctuation = false
+        lastAutoPairedCloseChar = nil
+        commitDirect(text: text, client: client)
+    }
+
     private func replaceComposition(_ range: Range<Int>, with text: String) {
-        let start = buffer.index(buffer.startIndex, offsetBy: range.lowerBound)
-        let end = buffer.index(buffer.startIndex, offsetBy: range.upperBound)
-        let rawStart = rawBuffer.index(rawBuffer.startIndex, offsetBy: range.lowerBound)
-        let rawEnd = rawBuffer.index(rawBuffer.startIndex, offsetBy: range.upperBound)
+        let clampedLower = max(0, min(range.lowerBound, buffer.count))
+        let clampedUpper = max(clampedLower, min(range.upperBound, buffer.count))
+        let start = buffer.index(buffer.startIndex, offsetBy: clampedLower)
+        let end = buffer.index(buffer.startIndex, offsetBy: clampedUpper)
+
+        let rawClampedLower = max(0, min(range.lowerBound, rawBuffer.count))
+        let rawClampedUpper = max(rawClampedLower, min(range.upperBound, rawBuffer.count))
+        let rawStart = rawBuffer.index(rawBuffer.startIndex, offsetBy: rawClampedLower)
+        let rawEnd = rawBuffer.index(rawBuffer.startIndex, offsetBy: rawClampedUpper)
         rawBuffer.replaceSubrange(rawStart..<rawEnd, with: text)
 
         let lowered = text.lowercased()
         let keepCase = isCalculatorComposition || (buffer.isEmpty && lowered.hasPrefix("v"))
         let normalized = (keepCase || lowered.count != text.count) ? text : lowered
         buffer.replaceSubrange(start..<end, with: normalized)
-        compositionCursor = range.lowerBound + normalized.count
+        compositionCursor = clampedLower + normalized.count
         // Rebuild the full reading after an edit, including already selected prefixes.
         if partialComposedText.isEmpty {
             originalFullBuffer = buffer
         } else {
-            let consumedLength = max(0, originalFullBuffer.count - (buffer.count - normalized.count + range.count))
+            let replacedCount = clampedUpper - clampedLower
+            let consumedLength = max(0, originalFullBuffer.count - (buffer.count - normalized.count + replacedCount))
             originalFullBuffer = String(originalFullBuffer.prefix(consumedLength)) + buffer
         }
     }
@@ -1188,8 +1490,34 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         replaceComposition(compositionCursor..<compositionCursor, with: text)
     }
 
+    private func effectiveBundleIdentifier(from client: Any?) -> String? {
+        if let raw = (resolveClient(client) as? IMKTextInput)?.bundleIdentifier()?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return raw
+        }
+        if let provided = frontmostBundleIdentifierProvider?()?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !provided.isEmpty {
+            return provided
+        }
+        let isRunningTests = NSClassFromString("XCTestCase") != nil
+            || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
+        if !isRunningTests,
+           let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !frontmost.isEmpty {
+            return frontmost
+        }
+        return nil
+    }
+
+    private func compatibilityProfile(for client: Any?) -> HostCompatibilityProfile {
+        ContextDetector.shared.compatibilityProfile(for: effectiveBundleIdentifier(from: client))
+    }
+
     private func avoidsSurroundingTextQueries(client: IMKTextInput) -> Bool {
-        ContextDetector.shared.avoidsSurroundingTextQueries(bundleIdentifier: client.bundleIdentifier())
+        compatibilityProfile(for: client).avoidsSurroundingTextQueries
     }
 
     private func precedingContext(client: Any?) -> String {
@@ -1198,7 +1526,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return PinyinContext.suffix(committedContext)
         }
         let selection = textInput.selectedRange()
-        guard selection.location != NSNotFound, selection.location > 0, selection.length == 0 else { return "" }
+        guard Self.isValidSelectionRange(selection), selection.location > 0, selection.length == 0 else { return "" }
         // Ask for a small UTF-16 window. A host may decline this request.
         let start = max(0, selection.location - 24)
         if let text = textInput.attributedSubstring(from: NSRange(location: start, length: selection.location - start))?.string {
@@ -1353,11 +1681,19 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         if showHUD {
             let anchor = queryHostCaretRect(client: targetClient)
             let level = (targetClient as? IMKTextInput)?.windowLevel()
+            let elevated = compatibilityProfile(for: targetClient).usesElevatedOverlayWindowLevel
             let badge = targetMode == .chinese ? "中" : "EN"
             let title = targetMode == .chinese ? "中文输入" : "英文模式"
             let isAccent = targetMode == .chinese
             onMainActor {
-                StatusHUDHolder.shared.show(badge: badge, title: title, isAccent: isAccent, anchorRect: anchor, clientWindowLevel: level)
+                StatusHUDHolder.shared.show(
+                    badge: badge,
+                    title: title,
+                    isAccent: isAccent,
+                    anchorRect: anchor,
+                    clientWindowLevel: level,
+                    elevatedOverlay: elevated
+                )
             }
         }
     }
@@ -1366,11 +1702,19 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         let targetClient = resolveClient(client)
         let anchor = queryHostCaretRect(client: targetClient)
         let level = (targetClient as? IMKTextInput)?.windowLevel()
+        let elevated = compatibilityProfile(for: targetClient).usesElevatedOverlayWindowLevel
         let isEnglishPunct = AetherSettings.shared.isEnglishPunctuationEnabled
         let badge = isEnglishPunct ? "." : "。"
         let title = isEnglishPunct ? "英文标点" : "中文标点"
         onMainActor {
-            StatusHUDHolder.shared.show(badge: badge, title: title, isAccent: !isEnglishPunct, anchorRect: anchor, clientWindowLevel: level)
+            StatusHUDHolder.shared.show(
+                badge: badge,
+                title: title,
+                isAccent: !isEnglishPunct,
+                anchorRect: anchor,
+                clientWindowLevel: level,
+                elevatedOverlay: elevated
+            )
         }
     }
 
@@ -1378,11 +1722,19 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         let targetClient = resolveClient(client)
         let anchor = queryHostCaretRect(client: targetClient)
         let level = (targetClient as? IMKTextInput)?.windowLevel()
+        let elevated = compatibilityProfile(for: targetClient).usesElevatedOverlayWindowLevel
         let isTraditional = AetherSettings.shared.isTraditionalChineseEnabled
         let badge = isTraditional ? "繁" : "简"
         let title = isTraditional ? "繁体中文" : "简体中文"
         onMainActor {
-            StatusHUDHolder.shared.show(badge: badge, title: title, isAccent: true, anchorRect: anchor, clientWindowLevel: level)
+            StatusHUDHolder.shared.show(
+                badge: badge,
+                title: title,
+                isAccent: true,
+                anchorRect: anchor,
+                clientWindowLevel: level,
+                elevatedOverlay: elevated
+            )
         }
     }
 
@@ -1464,26 +1816,17 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return
         }
         if [117, 123, 124, 125, 126, 115, 119, 116, 121, 36, 76].contains(keyCode) {
-            lastLearnedCommits.removeAll()
-            lastCommitWasSmartPunctuation = false
-            lastAutoPairedCloseChar = nil
-            lastCommittedChar = nil
-            committedContext = ""
-            committedContextEnd = nil
+            clearPassThroughTracking()
             return
         }
         guard let chars = characters, !chars.isEmpty,
+              !Self.isPrivateUseFunctionKey(chars),
               !chars.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains),
               let last = chars.last else { return }
         if let scalar = last.unicodeScalars.first, (0xF700...0xF8FF).contains(scalar.value) {
             return
         }
-        lastLearnedCommits.removeAll()
-        lastCommitWasSmartPunctuation = false
-        lastAutoPairedCloseChar = nil
-        lastCommittedChar = last
-        committedContext = String((committedContext + chars).suffix(24))
-        committedContextEnd = nil
+        recordPassThroughText(chars)
     }
 
     private func effectivePrecedingContext(client: Any?) -> String {
@@ -1492,18 +1835,20 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 return committedContext
             }
             let selection = textInput.selectedRange()
-            if selection.location == 0 {
-                if textInput.attributedSubstring(from: NSRange(location: 0, length: 0)) != nil {
-                    return ""
-                }
-            } else if selection.location != NSNotFound && selection.location > 0 {
-                let len = min(24, selection.location)
-                let start = selection.location - len
-                if let preceding = textInput.attributedSubstring(from: NSRange(location: start, length: len))?.string {
-                    return preceding
-                }
-                if let knownEnd = committedContextEnd, selection.location != knownEnd {
-                    return ""
+            if Self.isValidSelectionRange(selection) {
+                if selection.location == 0 {
+                    if textInput.attributedSubstring(from: NSRange(location: 0, length: 0)) != nil {
+                        return ""
+                    }
+                } else if selection.location > 0 {
+                    let len = min(24, selection.location)
+                    let start = selection.location - len
+                    if let preceding = textInput.attributedSubstring(from: NSRange(location: start, length: len))?.string {
+                        return preceding
+                    }
+                    if let knownEnd = committedContextEnd, selection.location != knownEnd {
+                        return ""
+                    }
                 }
             }
         }
@@ -1516,18 +1861,20 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 return lastCommittedChar
             }
             let selection = textInput.selectedRange()
-            if selection.location == 0 {
-                if textInput.attributedSubstring(from: NSRange(location: 0, length: 0)) != nil {
-                    return nil
-                }
-            } else if selection.location != NSNotFound && selection.location > 0 {
-                let len = min(2, selection.location)
-                let start = selection.location - len
-                if let preceding = textInput.attributedSubstring(from: NSRange(location: start, length: len))?.string {
-                    return preceding.last
-                }
-                if let knownEnd = committedContextEnd, selection.location != knownEnd {
-                    return nil
+            if Self.isValidSelectionRange(selection) {
+                if selection.location == 0 {
+                    if textInput.attributedSubstring(from: NSRange(location: 0, length: 0)) != nil {
+                        return nil
+                    }
+                } else if selection.location > 0 {
+                    let len = min(2, selection.location)
+                    let start = selection.location - len
+                    if let preceding = textInput.attributedSubstring(from: NSRange(location: start, length: len))?.string {
+                        return preceding.last
+                    }
+                    if let knownEnd = committedContextEnd, selection.location != knownEnd {
+                        return nil
+                    }
                 }
             }
         }
@@ -1565,7 +1912,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 return true
             }
             let selection = textInput.selectedRange()
-            if selection.location != NSNotFound,
+            if Self.isValidSelectionRange(selection),
                let nextText = textInput.attributedSubstring(from: NSRange(location: selection.location, length: 1))?.string,
                let nextChar = nextText.first,
                nextChar != closeChar {
@@ -1587,9 +1934,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         let ctx = effectivePrecedingContext(client: targetClient)
+        let profile = compatibilityProfile(for: targetClient)
         let canAutoPair = AetherSettings.shared.isAutoPairPunctuationEnabled
+            && profile.allowsSyntheticAutoPairEvents
             && (caretBacktrackHandler != nil || CGPreflightPostEventAccess())
-        let output = SmartPunctuation.shared.convertWithContext(
+        let output = punctuation.convertWithContext(
             char: char,
             precedingText: ctx,
             autoPairEnabled: canAutoPair
@@ -1622,23 +1971,45 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         guard let textInput = resolveClient(client) as? IMKTextInput else { return nil }
         var caretRect = NSRect.zero
         _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &caretRect)
-        if !CandidateCaretGeometry.isUsable(caretRect) {
-            if avoidsSurroundingTextQueries(client: textInput) {
-                caretRect = textInput.firstRect(
-                    forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil
+        if let normalized = CandidateCaretGeometry.normalizedCaretRect(caretRect) {
+            return normalized
+        }
+
+        if !avoidsSurroundingTextQueries(client: textInput) {
+            let marked = textInput.markedRange()
+            let selected = textInput.selectedRange()
+            let markedValid = Self.isValidSelectionRange(marked) && marked.length < 10_000_000
+            let selectedValid = Self.isValidSelectionRange(selected)
+
+            var candidateLocations: [Int] = []
+            if markedValid {
+                candidateLocations.append(marked.location)
+            }
+            if selectedValid && !candidateLocations.contains(selected.location) {
+                candidateLocations.append(selected.location)
+            }
+            if markedValid {
+                let markedEnd = NSMaxRange(marked)
+                if markedEnd < 10_000_000 && !candidateLocations.contains(markedEnd) {
+                    candidateLocations.append(markedEnd)
+                }
+            }
+            for location in candidateLocations {
+                let rect = textInput.firstRect(
+                    forCharacterRange: NSRange(location: location, length: 0),
+                    actualRange: nil
                 )
-            } else {
-                let marked = textInput.markedRange()
-                let selected = textInput.selectedRange()
-                let location = marked.location != NSNotFound ? marked.location : selected.location
-                if location != NSNotFound {
-                    caretRect = textInput.firstRect(
-                        forCharacterRange: NSRange(location: location, length: 0), actualRange: nil
-                    )
+                if let normalized = CandidateCaretGeometry.normalizedCaretRect(rect) {
+                    return normalized
                 }
             }
         }
-        return CandidateCaretGeometry.isUsable(caretRect) ? caretRect : nil
+
+        let zeroRect = textInput.firstRect(
+            forCharacterRange: NSRange(location: 0, length: 0),
+            actualRange: nil
+        )
+        return CandidateCaretGeometry.normalizedCaretRect(zeroRect)
     }
 
     private static func displayPinyinWithCursor(
@@ -1750,7 +2121,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         if rawBuffer != buffer {
             let preservedRaw = rawBuffer
             allCandidates = allCandidates.map { candidate in
-                guard candidate.comment == "英" else { return candidate }
+                guard candidate.comment == "英",
+                      candidate.text.lowercased() == buffer.lowercased() else { return candidate }
                 return Candidate(
                     id: candidate.id,
                     text: preservedRaw,
@@ -2002,7 +2374,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             committedContextEnd = nil
         } else {
             let selection = textInput.selectedRange()
-            committedContextEnd = selection.location != NSNotFound && selection.location > 0 && selection.length == 0
+            committedContextEnd = Self.isValidSelectionRange(selection) && selection.location > 0 && selection.length == 0
                 ? selection.location : nil
         }
     }
@@ -2047,7 +2419,12 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             inputMode = .chinese
         }
 
-        onMainActor { CandidatePanelHolder.shared.dismiss() }
+        onMainActor { [weak self] in
+            guard let self else { return }
+            if Self.currentActive === self || Self.currentActive == nil {
+                CandidatePanelHolder.shared.dismiss()
+            }
+        }
     }
 
     // MARK: - Floating Toolbox Panel Integration
@@ -2099,6 +2476,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         if let client {
             self.activeClient = client as AnyObject
         }
+        let targetClient = resolveClient(client)
+        let elevatedOverlay = compatibilityProfile(for: targetClient).usesElevatedOverlayWindowLevel
         onMainActor { [weak self] in
             let panel = ToolboxPanelHolder.shared
             Self.syncToolboxData(into: panel)
@@ -2120,7 +2499,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 self.commitDirect(text: textToCommit, client: targetClient)
                 panel?.dismiss()
             }
-            panel.show(tab: tab, anchorRect: anchorRect, clientWindowLevel: clientWindowLevel)
+            panel.show(tab: tab, anchorRect: anchorRect, clientWindowLevel: clientWindowLevel, elevatedOverlay: elevatedOverlay)
         }
     }
 
@@ -2241,11 +2620,12 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             var attributesZero = NSRect.zero
             _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &attributesZero)
             var attributesEnd = NSRect.zero
-            let location = marked.location != NSNotFound ? NSMaxRange(marked) : selected.location
-            if location != NSNotFound {
+            let markedValid = Self.isValidSelectionRange(marked) && marked.length < 10_000_000
+            let location = markedValid ? NSMaxRange(marked) : selected.location
+            if location != NSNotFound && location >= 0 && location < 10_000_000 {
                 _ = textInput.attributes(forCharacterIndex: location, lineHeightRectangle: &attributesEnd)
             }
-            let start = marked.location != NSNotFound ? textInput.firstRect(
+            let start = markedValid ? textInput.firstRect(
                 forCharacterRange: NSRange(location: marked.location, length: 0), actualRange: nil
             ) : .zero
             CandidateGeometryDiagnostics.record([
@@ -2297,7 +2677,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         let curSel = selectedIndexInPage
         let curPage = currentPage
         let curTotal = totalPages
-        let clientWindowLevel = (resolveClient(client) as? IMKTextInput)?.windowLevel()
+        let resolvedTarget = resolveClient(client)
+        let clientWindowLevel = (resolvedTarget as? IMKTextInput)?.windowLevel()
+        let elevatedOverlay = compatibilityProfile(for: resolvedTarget).usesElevatedOverlayWindowLevel
 
         onMainActor { [weak self] in
             let panel = CandidatePanelHolder.shared
@@ -2335,20 +2717,24 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             panel.state.onPageDelta = { delta in
                 self?.flipPage(delta: delta, client: self?.activeClient)
             }
-            panel.show(caretRect: caretRect, clientWindowLevel: clientWindowLevel)
+            panel.show(caretRect: caretRect, clientWindowLevel: clientWindowLevel, elevatedOverlay: elevatedOverlay)
         }
 
         if usedMouseFallback {
             let expectedGeneration = compositionGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
-                guard let self, !self.buffer.isEmpty, self.compositionGeneration == expectedGeneration,
-                      self.lastCompositionCaretRect == nil,
-                      let resolvedCaret = self.queryHostCaretRect(client: self.activeClient) else { return }
-                self.lastCompositionCaretRect = resolvedCaret
-                let level = (self.resolveClient(self.activeClient) as? IMKTextInput)?.windowLevel()
-                MainActor.assumeIsolated {
-                    CandidatePanelHolder.shared.resetAnchor()
-                    CandidatePanelHolder.shared.show(caretRect: resolvedCaret, clientWindowLevel: level)
+            for delay in [0.02, 0.08] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, !self.buffer.isEmpty, self.compositionGeneration == expectedGeneration,
+                          self.lastCompositionCaretRect == nil,
+                          let resolvedCaret = self.queryHostCaretRect(client: self.activeClient) else { return }
+                    self.lastCompositionCaretRect = resolvedCaret
+                    let resolvedTarget = self.resolveClient(self.activeClient)
+                    let level = (resolvedTarget as? IMKTextInput)?.windowLevel()
+                    let elevated = self.compatibilityProfile(for: resolvedTarget).usesElevatedOverlayWindowLevel
+                    MainActor.assumeIsolated {
+                        CandidatePanelHolder.shared.resetAnchor()
+                        CandidatePanelHolder.shared.show(caretRect: resolvedCaret, clientWindowLevel: level, elevatedOverlay: elevated)
+                    }
                 }
             }
         }
