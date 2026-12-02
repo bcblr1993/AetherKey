@@ -153,3 +153,9 @@ xcodebuild -project AetherKey.xcodeproj -scheme AetherSetup -configuration Relea
 - **零漏键组合管线与协议全对等**：修复 `commitComposition(_:)` 调用非正式协议 `super` 触发未识别选择器崩溃的问题并改为完整循环排空；补全 `inputText(_:client:)` 与 `didCommand(by:client:)` 翻页、以词定字、分号次选及混合串 `"a好"` 吞字修复；实现 `mouseDown(onCharacterIndex:...)` 鼠标点选拼音光标定位；精确分流 `Option`/Meta 快捷键、小键盘及 `0xF700–0xF8FF` 功能键；修复中英混输大小写覆盖重复候选词条问题。
 - **通用光标归一化与浮层层级抬升**：支持零高度光标矩形归一化、`firstRect({0, 0})` 终极兜底、Web/Electron 异步 `0.02s`/`0.08s` 重锚，以及系统浮层下候选框/工具箱/状态胶囊层级自动抬升与强制前置。
 - **全场景测试与 700 步 Fuzz 压测**：`Tests/UniversalCompatibilityTests.swift` 新增 19 项真实宿主模拟与不变量压力测试，全量 135 项测试（3 个测试套件）零失败通过。
+
+### 3.0.1 紧急修复：消除冷启动主线程自死锁
+
+- **彻底修复 `SmartPunctuation.resetState()` 冷启动主线程自死锁**：移除锁内对 `Self.shared` 的惰性单例访问，改用构造期固化的 `isSharedInstance` 标记区分共享实例与会话实例，避免首次应用切换失焦时在主线程 `dispatch_once` 重入同一非递归 `NSLock` 导致输入法及同步等待方挂死。
+- **冷启动热路径零开销面板守卫**：`CandidatePanelHolder` 与 `ToolboxPanelHolder` 改为按需懒创建，`deactivateServer` 与空缓冲常规按键直接通过 `isPanelVisible` / `dismissIfCreated()` 短路，避免冷启动首轮事件无谓初始化 SwiftUI 面板。
+- **冷启动子进程与并发压测回归**：新增独立子进程冷启动防死锁探测用例与 8 线程并发压测用例，全量测试扩展至 137 项并全部通过。

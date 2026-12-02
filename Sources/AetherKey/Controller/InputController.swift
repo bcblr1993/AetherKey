@@ -6,7 +6,22 @@ import InputMethodKit
 /// Global shared candidate panel instance
 @MainActor
 public enum CandidatePanelHolder {
-    public static let shared = CandidatePanel()
+    private static var _shared: CandidatePanel?
+
+    public static var shared: CandidatePanel {
+        if let existing = _shared { return existing }
+        let panel = CandidatePanel()
+        _shared = panel
+        return panel
+    }
+
+    public static func dismissIfCreated() {
+        _shared?.dismiss()
+    }
+
+    public static func resetAnchorIfCreated() {
+        _shared?.resetAnchor()
+    }
 }
 
 /// AetherKey Input Controller conforming to macOS IMKServer specifications.
@@ -119,7 +134,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 Self.currentActive = nil
             }
             if isCurrentOrNone {
-                ToolboxPanelHolder.shared.dismiss()
+                ToolboxPanelHolder.dismissIfCreated()
             }
         }
         if !buffer.isEmpty {
@@ -154,7 +169,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             ? "五笔 86 · \(WubiEngine.shared.entryCount.formatted()) 条编码"
             : "\(PinyinLexicon.entryCount.formatted()) 条拼音词库"
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.0") · \(dictionaryTitle) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.1") · \(dictionaryTitle) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)",
             action: nil,
             keyEquivalent: ""
         )
@@ -436,8 +451,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
     public override func hidePalettes() {
         onMainActor {
-            CandidatePanelHolder.shared.dismiss()
-            ToolboxPanelHolder.shared.dismiss()
+            CandidatePanelHolder.dismissIfCreated()
+            ToolboxPanelHolder.dismissIfCreated()
         }
         super.hidePalettes()
     }
@@ -731,7 +746,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         // Intercept navigation/commit keys while floating ToolboxPanel is visible and composition buffer is empty
-        if buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible }) {
+        if buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.isPanelVisible }) {
             if handleToolboxKeyEvent(keyCode: keyCode, characters: resolvedChars, bareModifiers: bareModifiers) {
                 return true
             }
@@ -970,7 +985,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         guard let aSelector else { return false }
 
         if buffer.isEmpty {
-            guard onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible }) else { return false }
+            guard onMainActorSync({ ToolboxPanelHolder.isPanelVisible }) else { return false }
             switch aSelector {
             case #selector(NSResponder.cancelOperation(_:)):
                 return handleToolboxKeyEvent(keyCode: 53, characters: nil, bareModifiers: [])
@@ -1118,7 +1133,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
         synchronizeManualMode(client: sender)
 
-        let toolboxVisibleAtStart = buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible })
+        let toolboxVisibleAtStart = buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.isPanelVisible })
         if inputMode == .english && buffer.isEmpty && !toolboxVisibleAtStart {
             let visible = string.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
             if !visible.isEmpty {
@@ -1132,7 +1147,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         for char in string {
             let charStr = String(char)
             if buffer.isEmpty {
-                if onMainActorSync({ ToolboxPanelHolder.shared.state.isVisible }),
+                if onMainActorSync({ ToolboxPanelHolder.isPanelVisible }),
                    handleToolboxTextCharacter(char) {
                     handled = true
                     continue
@@ -1484,7 +1499,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             // Defer caret query until after updateClientMarkedText sends setMarkedText so
             // grid/cell hosts (e.g. Excel) enter cell edit mode before geometry is queried.
             lastCompositionCaretRect = nil
-            onMainActor { CandidatePanelHolder.shared.resetAnchor() }
+            onMainActor { CandidatePanelHolder.resetAnchorIfCreated() }
         }
         replaceComposition(compositionCursor..<compositionCursor, with: text)
     }
@@ -2295,7 +2310,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             compositionCursor = buffer.count
             compositionGeneration += 1
             lastCompositionCaretRect = nil
-            onMainActor { CandidatePanelHolder.shared.resetAnchor() }
+            onMainActor { CandidatePanelHolder.resetAnchorIfCreated() }
             updateCandidates(client: targetClient)
             return
         }
@@ -2421,7 +2436,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         onMainActor { [weak self] in
             guard let self else { return }
             if Self.currentActive === self || Self.currentActive == nil {
-                CandidatePanelHolder.shared.dismiss()
+                CandidatePanelHolder.dismissIfCreated()
             }
         }
     }
@@ -2458,12 +2473,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
     private func toggleToolbox(tab: ToolboxTab, client: Any?) {
         let shouldDismiss = onMainActorSync {
-            let state = ToolboxPanelHolder.shared.state
-            return state.isVisible && state.activeTab == tab
+            ToolboxPanelHolder.isPanelVisible && ToolboxPanelHolder.shared.state.activeTab == tab
         }
         if shouldDismiss {
             onMainActorSync {
-                ToolboxPanelHolder.shared.dismiss()
+                ToolboxPanelHolder.dismissIfCreated()
                 return true
             }
         } else {

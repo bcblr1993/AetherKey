@@ -490,7 +490,22 @@ public final class ToolboxPanelState: ObservableObject {
 
 @MainActor
 public enum ToolboxPanelHolder {
-    public static let shared = ToolboxPanel()
+    private static var _shared: ToolboxPanel?
+
+    public static var shared: ToolboxPanel {
+        if let existing = _shared { return existing }
+        let panel = ToolboxPanel()
+        _shared = panel
+        return panel
+    }
+
+    public static var isPanelVisible: Bool {
+        _shared?.state.isVisible ?? false
+    }
+
+    public static func dismissIfCreated() {
+        _shared?.dismiss()
+    }
 }
 
 /// Non-activating floating toolbox window providing quick snippets, clipboard history, and symbols/emojis.

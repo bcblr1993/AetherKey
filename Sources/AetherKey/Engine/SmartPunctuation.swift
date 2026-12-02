@@ -16,12 +16,13 @@ public struct PunctuationOutput: Sendable, Equatable {
 /// Smart punctuation engine: Converts ASCII punctuation to Chinese typographic counterparts,
 /// with stateful quote pairing (“” / ‘’) and intelligent decimal/colon retention when typing numbers.
 public final class SmartPunctuation: @unchecked Sendable {
-    public static let shared = SmartPunctuation()
+    public static let shared = SmartPunctuation(isSharedInstance: true)
 
     private static let globalResetLock = NSLock()
     nonisolated(unsafe) private static var globalResetGeneration: UInt64 = 0
 
     private let lock = NSLock()
+    private let isSharedInstance: Bool
     private var syncedResetGeneration: UInt64
     private var isDoubleQuoteOpen: Bool = false
     private var isSingleQuoteOpen: Bool = false
@@ -30,7 +31,12 @@ public final class SmartPunctuation: @unchecked Sendable {
     private enum PairKind { case doubleQuote, singleQuote, openCorner, closeCorner }
     private var lastConvertedPair: PairKind? = nil
 
-    public init() {
+    public convenience init() {
+        self.init(isSharedInstance: false)
+    }
+
+    private init(isSharedInstance: Bool) {
+        self.isSharedInstance = isSharedInstance
         Self.globalResetLock.lock()
         self.syncedResetGeneration = Self.globalResetGeneration
         Self.globalResetLock.unlock()
@@ -93,7 +99,7 @@ public final class SmartPunctuation: @unchecked Sendable {
     /// reset generation so all active controller instances also re-sync their state.
     public func resetState() {
         Self.globalResetLock.lock()
-        if self === Self.shared {
+        if isSharedInstance {
             Self.globalResetGeneration &+= 1
         }
         let targetGeneration = Self.globalResetGeneration

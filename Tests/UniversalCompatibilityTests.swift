@@ -1775,4 +1775,107 @@ struct UniversalCompatibilityTests {
         #expect(!CandidatePanelHolder.shared.state.isVisible)
         verifyRecovery()
     }
+
+    @Test("Cold-start SmartPunctuation().resetState() before shared initialization never deadlocks")
+    func coldStartSmartPunctuationResetDoesNotDeadlock() throws {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let smartPunctURL = projectRoot.appendingPathComponent("Sources/AetherKey/Engine/SmartPunctuation.swift")
+        #expect(FileManager.default.fileExists(atPath: smartPunctURL.path))
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aetherkey-coldstart-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driverURL = tempDir.appendingPathComponent("main.swift")
+        let binaryURL = tempDir.appendingPathComponent("coldstart_probe")
+        let driverSource = #"""
+import Foundation
+
+// Crucially: SmartPunctuation.shared has NEVER been touched yet in this fresh process.
+let firstController = SmartPunctuation()
+firstController.resetState() // Must not deadlock on dispatch_once -> init() -> globalResetLock
+
+assert(firstController.convert(char: "\"", precedingChar: nil) == "“")
+assert(firstController.convert(char: "\"", precedingChar: "a") == "”")
+assert(firstController.convert(char: "\"", precedingChar: nil) == "“")
+
+// Now touch SmartPunctuation.shared for the first time and verify epoch propagation still works.
+SmartPunctuation.shared.resetState()
+assert(firstController.convert(char: "\"", precedingChar: nil) == "“")
+
+// Instance-scoped resetState must NOT reset SmartPunctuation.shared or other controllers.
+let secondController = SmartPunctuation()
+assert(SmartPunctuation.shared.convert(char: "\"", precedingChar: nil) == "“")
+secondController.resetState()
+assert(SmartPunctuation.shared.convert(char: "\"", precedingChar: "x") == "”")
+print("COLD_START_OK")
+"""#
+        try driverSource.write(to: driverURL, atomically: true, encoding: .utf8)
+
+        let compile = Process()
+        compile.executableURL = URL(fileURLWithPath: "/usr/bin/swiftc")
+        compile.arguments = ["-swift-version", "6", smartPunctURL.path, driverURL.path, "-o", binaryURL.path]
+        let compileErr = Pipe()
+        compile.standardError = compileErr
+        try compile.run()
+        compile.waitUntilExit()
+        if compile.terminationStatus != 0 {
+            let errText = String(data: compileErr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            Issue.record("Failed to compile cold-start probe: \(errText)")
+            return
+        }
+
+        let probe = Process()
+        probe.executableURL = binaryURL
+        let outPipe = Pipe()
+        probe.standardOutput = outPipe
+        let exited = DispatchSemaphore(value: 0)
+        probe.terminationHandler = { _ in exited.signal() }
+        try probe.run()
+
+        let waitResult = exited.wait(timeout: .now() + 5.0)
+        if waitResult == .timedOut {
+            probe.terminate()
+            _ = exited.wait(timeout: .now() + 1.0)
+            Issue.record("Cold-start SmartPunctuation().resetState() deadlocked and timed out after 5s")
+            return
+        }
+
+        #expect(probe.terminationStatus == 0)
+        let stdout = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        #expect(stdout.contains("COLD_START_OK"))
+    }
+
+    @Test("SmartPunctuation concurrent resetState and conversion stress test never deadlocks")
+    func smartPunctuationConcurrentStressTest() async {
+        SmartPunctuation.shared.resetState()
+        defer { SmartPunctuation.shared.resetState() }
+
+        await withTaskGroup(of: Void.self) { group in
+            for workerIdx in 0..<8 {
+                group.addTask {
+                    let local = SmartPunctuation()
+                    for iter in 0..<300 {
+                        if iter % 15 == 0 {
+                            local.resetState()
+                        }
+                        if workerIdx == 0 && iter % 40 == 0 {
+                            SmartPunctuation.shared.resetState()
+                        }
+                        _ = local.convert(char: "\"", precedingChar: nil)
+                        _ = local.convertWithContext(char: "(", precedingText: "中文", autoPairEnabled: iter % 2 == 0)
+                        local.rollbackLastQuoteIfNeeded()
+                        _ = SmartPunctuation.shared.convert(char: "'", precedingChar: nil)
+                    }
+                }
+            }
+        }
+
+        SmartPunctuation.shared.resetState()
+        let verifyInstance = SmartPunctuation()
+        #expect(verifyInstance.convert(char: "\"", precedingChar: nil) == "“")
+    }
 }
