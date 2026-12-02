@@ -93,13 +93,34 @@ enum CandidateCaretGeometry {
             && rect.height >= 1 && rect.height <= 512
     }
 
-    static func effectiveWindowLevel(for clientWindowLevel: CGWindowLevel?) -> NSWindow.Level {
-        let baseLevel = NSWindow.Level.popUpMenu.rawValue
-        guard let clientWindowLevel, Int(clientWindowLevel) >= baseLevel else {
-            return .popUpMenu
+    static func normalizedCaretRect(_ rect: NSRect, defaultHeight: CGFloat = 20) -> NSRect? {
+        if isUsable(rect) {
+            return rect
         }
+        guard rect.origin.x.isFinite,
+              rect.origin.y.isFinite,
+              rect.width.isFinite,
+              rect.height.isFinite,
+              !(rect.origin.x == 0 && rect.origin.y == 0),
+              abs(rect.origin.x) >= 1 || abs(rect.origin.y) >= 1,
+              abs(rect.origin.x) < 100_000 && abs(rect.origin.y) < 100_000,
+              rect.width >= 0 && rect.width < 10_000,
+              rect.height >= 0 && rect.height < 1 else {
+            return nil
+        }
+        return NSRect(x: rect.origin.x, y: rect.origin.y, width: rect.width, height: max(1, defaultHeight))
+    }
+
+    static func effectiveWindowLevel(for clientWindowLevel: CGWindowLevel?, elevatedOverlay: Bool = false) -> NSWindow.Level {
+        let baseLevel = NSWindow.Level.popUpMenu.rawValue
         let maxLevel = Int(CGWindowLevelForKey(.maximumWindow)) - 1
-        return NSWindow.Level(rawValue: min(maxLevel, Int(clientWindowLevel) + 1))
+        if let clientWindowLevel, Int(clientWindowLevel) >= baseLevel {
+            return NSWindow.Level(rawValue: min(maxLevel, Int(clientWindowLevel) + 1))
+        }
+        if elevatedOverlay {
+            return NSWindow.Level(rawValue: min(maxLevel, baseLevel + 1))
+        }
+        return .popUpMenu
     }
 }
 
@@ -231,6 +252,7 @@ public final class CandidatePanel: NSPanel, @unchecked Sendable {
 
     /// Measure the mounted content synchronously, then place it without a window resize animation.
     public func updatePosition(caretRect: NSRect) {
+        let caretRect = CandidateCaretGeometry.normalizedCaretRect(caretRect) ?? caretRect
         let targetScreen = Self.targetScreen(for: caretRect)
         let screen = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
         if lastMeasuredViewMode != state.viewMode
@@ -273,15 +295,27 @@ public final class CandidatePanel: NSPanel, @unchecked Sendable {
     }
 
     /// Fade only on a new presentation; typing and page changes update in place.
-    public func show(caretRect: NSRect, clientWindowLevel: CGWindowLevel? = nil) {
+    public func show(caretRect: NSRect, clientWindowLevel: CGWindowLevel? = nil, elevatedOverlay: Bool = false) {
         state.syncFromSettings()
         StatusHUDHolder.shared.hideImmediately()
-        let desiredLevel = CandidateCaretGeometry.effectiveWindowLevel(for: clientWindowLevel)
-        if self.level != desiredLevel { self.level = desiredLevel }
+        let desiredLevel = CandidateCaretGeometry.effectiveWindowLevel(for: clientWindowLevel, elevatedOverlay: elevatedOverlay)
+        let levelChanged = self.level != desiredLevel
+        if levelChanged { self.level = desiredLevel }
+        let normalizedCaret = CandidateCaretGeometry.normalizedCaretRect(caretRect) ?? caretRect
         let wasVisible = state.isVisible
         state.isVisible = true
-        updatePosition(caretRect: caretRect)
-        guard !wasVisible else { return }
+        updatePosition(caretRect: normalizedCaret)
+        if wasVisible {
+            if levelChanged || !isVisible || fadeTimer != nil {
+                fadeTimer?.cancel()
+                fadeTimer = nil
+                fadeCompletion = nil
+                presentationGeneration += 1
+                alphaValue = 1
+                orderFrontRegardless()
+            }
+            return
+        }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         // Continue from the current opacity if a new composition interrupts dismissal.
         if !isVisible { alphaValue = reduceMotion ? 1 : 0 }
@@ -421,7 +455,7 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
         contentView = hostingView
     }
 
-    public func show(badge: String, title: String, isAccent: Bool = true, anchorRect: NSRect?, clientWindowLevel: CGWindowLevel? = nil) {
+    public func show(badge: String, title: String, isAccent: Bool = true, anchorRect: NSRect?, clientWindowLevel: CGWindowLevel? = nil, elevatedOverlay: Bool = false) {
         hideWorkItem?.cancel()
         hideWorkItem = nil
         fadeTimer?.cancel()
@@ -429,7 +463,7 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
         generation += 1
         let currentGeneration = generation
 
-        let desiredLevel = CandidateCaretGeometry.effectiveWindowLevel(for: clientWindowLevel)
+        let desiredLevel = CandidateCaretGeometry.effectiveWindowLevel(for: clientWindowLevel, elevatedOverlay: elevatedOverlay)
         if self.level != desiredLevel { self.level = desiredLevel }
 
         state.badge = badge
@@ -440,7 +474,7 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
         hostingView.layoutSubtreeIfNeeded()
         let size = hostingView.fittingSize
         let mouse = NSEvent.mouseLocation
-        let caret = (anchorRect.flatMap { CandidateCaretGeometry.isUsable($0) ? $0 : nil })
+        let caret = anchorRect.flatMap { CandidateCaretGeometry.normalizedCaretRect($0) }
             ?? NSRect(x: mouse.x, y: mouse.y, width: 0, height: 22)
         let screen = CandidatePanel.targetScreen(for: caret)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)

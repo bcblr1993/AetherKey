@@ -545,7 +545,7 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
         contentView = hostingView
     }
 
-    public func show(tab: ToolboxTab? = nil, anchorRect: NSRect?, clientWindowLevel: CGWindowLevel? = nil) {
+    public func show(tab: ToolboxTab? = nil, anchorRect: NSRect?, clientWindowLevel: CGWindowLevel? = nil, elevatedOverlay: Bool = false) {
         if let tab {
             state.activeTab = tab
         }
@@ -557,14 +557,25 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
         }
 
         StatusHUDHolder.shared.hideImmediately()
-        let desiredLevel = CandidateCaretGeometry.effectiveWindowLevel(for: clientWindowLevel)
-        if level != desiredLevel { level = desiredLevel }
+        let desiredLevel = CandidateCaretGeometry.effectiveWindowLevel(for: clientWindowLevel, elevatedOverlay: elevatedOverlay)
+        let levelChanged = level != desiredLevel
+        if levelChanged { level = desiredLevel }
 
         let wasVisible = state.isVisible
         state.isVisible = true
         updatePosition(anchorRect: anchorRect)
 
-        guard !wasVisible else { return }
+        if wasVisible {
+            if levelChanged || !isVisible || fadeTimer != nil {
+                fadeTimer?.cancel()
+                fadeTimer = nil
+                fadeCompletion = nil
+                presentationGeneration += 1
+                alphaValue = 1
+                orderFrontRegardless()
+            }
+            return
+        }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !isVisible { alphaValue = reduceMotion ? 1 : 0 }
         orderFrontRegardless()
@@ -614,7 +625,7 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
 
     private func updatePosition(anchorRect: NSRect?) {
         let mouse = NSEvent.mouseLocation
-        let caret = (anchorRect.flatMap { CandidateCaretGeometry.isUsable($0) ? $0 : nil })
+        let caret = anchorRect.flatMap { CandidateCaretGeometry.normalizedCaretRect($0) }
             ?? NSRect(x: mouse.x, y: mouse.y, width: 0, height: 22)
         let screen = CandidatePanel.targetScreen(for: caret)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1920, height: 1080)
