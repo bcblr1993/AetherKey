@@ -17,14 +17,24 @@ public struct PunctuationOutput: Sendable, Equatable {
 /// with stateful quote pairing (“” / ‘’) and intelligent decimal/colon retention when typing numbers.
 public final class SmartPunctuation: @unchecked Sendable {
     public static let shared = SmartPunctuation()
-    
+
+    private static let globalResetLock = NSLock()
+    nonisolated(unsafe) private static var globalResetGeneration: UInt64 = 0
+
     private let lock = NSLock()
+    private var syncedResetGeneration: UInt64
     private var isDoubleQuoteOpen: Bool = false
     private var isSingleQuoteOpen: Bool = false
     private var isOpenCornerBracketInner: Bool = false
     private var isCloseCornerBracketInner: Bool = false
     private enum PairKind { case doubleQuote, singleQuote, openCorner, closeCorner }
     private var lastConvertedPair: PairKind? = nil
+
+    public init() {
+        Self.globalResetLock.lock()
+        self.syncedResetGeneration = Self.globalResetGeneration
+        Self.globalResetLock.unlock()
+    }
     
     /// Aligned with Sogou Pinyin's `symbolset2.plist` (`jian-ban` Simplified Chinese punctuation table)
     private let punctuationMap: [Character: String] = [
@@ -53,14 +63,45 @@ public final class SmartPunctuation: @unchecked Sendable {
         "'": "‘"
     ]
     
-    /// Resets quote pairing state (e.g. when starting a new session or test).
-    public func resetState() {
-        lock.lock()
+    private func clearStateLocked() {
         isDoubleQuoteOpen = false
         isSingleQuoteOpen = false
         isOpenCornerBracketInner = false
         isCloseCornerBracketInner = false
         lastConvertedPair = nil
+    }
+
+    private func syncGlobalResetIfNeededLocked() {
+        Self.globalResetLock.lock()
+        let currentGeneration = Self.globalResetGeneration
+        Self.globalResetLock.unlock()
+
+        if syncedResetGeneration != currentGeneration {
+            clearStateLocked()
+            syncedResetGeneration = currentGeneration
+        }
+    }
+
+    private func resetLastConvertedPair() {
+        lock.lock()
+        syncGlobalResetIfNeededLocked()
+        lastConvertedPair = nil
+        lock.unlock()
+    }
+
+    /// Resets quote pairing state. Resetting `SmartPunctuation.shared` advances the global
+    /// reset generation so all active controller instances also re-sync their state.
+    public func resetState() {
+        Self.globalResetLock.lock()
+        if self === Self.shared {
+            Self.globalResetGeneration &+= 1
+        }
+        let targetGeneration = Self.globalResetGeneration
+        Self.globalResetLock.unlock()
+
+        lock.lock()
+        clearStateLocked()
+        syncedResetGeneration = targetGeneration
         lock.unlock()
     }
 
@@ -68,6 +109,7 @@ public final class SmartPunctuation: @unchecked Sendable {
     public func rollbackLastQuoteIfNeeded() {
         lock.lock()
         defer { lock.unlock() }
+        syncGlobalResetIfNeededLocked()
         guard let last = lastConvertedPair else { return }
         switch last {
         case .doubleQuote: isDoubleQuoteOpen.toggle()
@@ -77,52 +119,55 @@ public final class SmartPunctuation: @unchecked Sendable {
         }
         lastConvertedPair = nil
     }
-    
+
     /// Converts input character to smart punctuation.
     /// - Preserves half-width '.' or ':' after a digit (e.g. 3.14, 12:30).
     /// - Alternates opening and closing curly quotes for '"' and '\''.
     public func convert(char: Character, precedingChar: Character?) -> String {
         // Decimal point retention rule: e.g. 3.14, 0.05
         if char == "." {
-            lock.lock(); lastConvertedPair = nil; lock.unlock()
+            resetLastConvertedPair()
             if let prev = precedingChar, prev.isNumber {
                 return "."
             }
             return "。"
         }
-        
+
         // Colon retention in time or ratio: e.g. 12:30
         if char == ":" {
-            lock.lock(); lastConvertedPair = nil; lock.unlock()
+            resetLastConvertedPair()
             if let prev = precedingChar, prev.isNumber {
                 return ":"
             }
             return "："
         }
-        
+
         // Stateful double quote pairing: “ ... ”
         if char == "\"" {
             lock.lock()
+            syncGlobalResetIfNeededLocked()
             let result = isDoubleQuoteOpen ? "”" : "“"
             isDoubleQuoteOpen.toggle()
             lastConvertedPair = .doubleQuote
             lock.unlock()
             return result
         }
-        
+
         // Stateful single quote pairing: ‘ ... ’
         if char == "'" {
             lock.lock()
+            syncGlobalResetIfNeededLocked()
             let result = isSingleQuoteOpen ? "’" : "‘"
             isSingleQuoteOpen.toggle()
             lastConvertedPair = .singleQuote
             lock.unlock()
             return result
         }
-        
+
         // Sogou-style corner bracket alternation: { -> 「 / 『, } -> 」 / 』
         if char == "{" {
             lock.lock()
+            syncGlobalResetIfNeededLocked()
             let result = isOpenCornerBracketInner ? "『" : "「"
             isOpenCornerBracketInner.toggle()
             lastConvertedPair = .openCorner
@@ -131,17 +176,27 @@ public final class SmartPunctuation: @unchecked Sendable {
         }
         if char == "}" {
             lock.lock()
+            syncGlobalResetIfNeededLocked()
             let result = isCloseCornerBracketInner ? "』" : "」"
             isCloseCornerBracketInner.toggle()
             lastConvertedPair = .closeCorner
             lock.unlock()
             return result
         }
-        
-        lock.lock(); lastConvertedPair = nil; lock.unlock()
+
+        resetLastConvertedPair()
         return punctuationMap[char] ?? String(char)
     }
-    
+
+    private static let autoPairMap: [Character: (text: String, closeChar: Character)] = [
+        "(": ("（）", "）"),
+        "[": ("【】", "】"),
+        "{": ("「」", "」"),
+        "<": ("《》", "》"),
+        "\"": ("“”", "”"),
+        "'": ("‘’", "’")
+    ]
+
     /// Context-aware punctuation conversion:
     /// - Keeps half-width `.`, `:`, `/`, `_`, `@` inside URLs, emails, domains, file paths, identifiers, and numbers.
     /// - When `autoPairEnabled` is true, emits paired Chinese brackets/quotes with `cursorBackOffset = 1`.
@@ -151,39 +206,19 @@ public final class SmartPunctuation: @unchecked Sendable {
         autoPairEnabled: Bool
     ) -> PunctuationOutput {
         if char == "@" {
-            lock.lock(); lastConvertedPair = nil; lock.unlock()
+            resetLastConvertedPair()
             return PunctuationOutput(text: "@", cursorBackOffset: 0, autoPairedCloseChar: nil)
         }
 
         if (char == "." || char == ":" || char == "/" || char == "_"),
            Self.shouldKeepHalfWidth(char: char, precedingText: precedingText) {
-            lock.lock(); lastConvertedPair = nil; lock.unlock()
+            resetLastConvertedPair()
             return PunctuationOutput(text: String(char), cursorBackOffset: 0, autoPairedCloseChar: nil)
         }
 
-        if autoPairEnabled {
-            switch char {
-            case "(":
-                lock.lock(); lastConvertedPair = nil; lock.unlock()
-                return PunctuationOutput(text: "（）", cursorBackOffset: 1, autoPairedCloseChar: "）")
-            case "[":
-                lock.lock(); lastConvertedPair = nil; lock.unlock()
-                return PunctuationOutput(text: "【】", cursorBackOffset: 1, autoPairedCloseChar: "】")
-            case "{":
-                lock.lock(); lastConvertedPair = nil; lock.unlock()
-                return PunctuationOutput(text: "「」", cursorBackOffset: 1, autoPairedCloseChar: "」")
-            case "<":
-                lock.lock(); lastConvertedPair = nil; lock.unlock()
-                return PunctuationOutput(text: "《》", cursorBackOffset: 1, autoPairedCloseChar: "》")
-            case "\"":
-                lock.lock(); lastConvertedPair = nil; lock.unlock()
-                return PunctuationOutput(text: "“”", cursorBackOffset: 1, autoPairedCloseChar: "”")
-            case "'":
-                lock.lock(); lastConvertedPair = nil; lock.unlock()
-                return PunctuationOutput(text: "‘’", cursorBackOffset: 1, autoPairedCloseChar: "’")
-            default:
-                break
-            }
+        if autoPairEnabled, let pair = Self.autoPairMap[char] {
+            resetLastConvertedPair()
+            return PunctuationOutput(text: pair.text, cursorBackOffset: 1, autoPairedCloseChar: pair.closeChar)
         }
 
         let converted = convert(char: char, precedingChar: precedingText.last)
