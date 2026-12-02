@@ -50,6 +50,7 @@
 		8F32F8800A6B17512E59B750 /* VModeCalculator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3F59631917A3377A23C34E8 /* VModeCalculator.swift */; };
 		90D608A401EAFEBA6FF2E497 /* DoublePinyin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BCD3995DF9B02DCE15AB65C /* DoublePinyin.swift */; };
 		92570465FC57861E02858AA7 /* EmojiLexicon.swift in Sources */ = {isa = PBXBuildFile; fileRef = E747FB7796928B423D825813 /* EmojiLexicon.swift */; };
+		9644B63F0C3A07ABA4ABC72D /* UniversalCompatibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC15E36A16AE8E421E3E6637 /* UniversalCompatibilityTests.swift */; };
 		9879D393B4773F5BE939F834 /* SmartPunctuation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DA9C51B6D466A76F225F2E5 /* SmartPunctuation.swift */; };
 		9A3DF1111CAAF3D56C69571B /* LanguageModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF569D9A03FEDDFE1132EB9D /* LanguageModel.swift */; };
 		9F45FCC2759A6CD4C6FC5F19 /* EmojiLexicon.swift in Sources */ = {isa = PBXBuildFile; fileRef = E747FB7796928B423D825813 /* EmojiLexicon.swift */; };
@@ -151,6 +152,7 @@
 		E3F59631917A3377A23C34E8 /* VModeCalculator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VModeCalculator.swift; sourceTree = "<group>"; };
 		E747FB7796928B423D825813 /* EmojiLexicon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmojiLexicon.swift; sourceTree = "<group>"; };
 		E831E89215765786C02456D6 /* AetherKeyTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AetherKeyTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		EC15E36A16AE8E421E3E6637 /* UniversalCompatibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UniversalCompatibilityTests.swift; sourceTree = "<group>"; };
 		EC9412423EE20C4365CABC81 /* AetherSetup.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AetherSetup.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F2EF26465CE46BD201D01E48 /* zh-Hans.lproj */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "zh-Hans.lproj"; path = "Resources/zh-Hans.lproj"; sourceTree = SOURCE_ROOT; };
 		FC10F34BDBF51CA3EA087FE3 /* en.lproj */ = {isa = PBXFileReference; lastKnownFileType = folder; name = en.lproj; path = Resources/en.lproj; sourceTree = SOURCE_ROOT; };
@@ -231,6 +233,7 @@
 			isa = PBXGroup;
 			children = (
 				0C41E990A6B671CF577E1207 /* AetherKeyTests.swift */,
+				EC15E36A16AE8E421E3E6637 /* UniversalCompatibilityTests.swift */,
 			);
 			path = Tests;
 			sourceTree = "<group>";
@@ -439,6 +442,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				565B55F61F65BECBC364BCF2 /* AetherKeyTests.swift in Sources */,
+				9644B63F0C3A07ABA4ABC72D /* UniversalCompatibilityTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
