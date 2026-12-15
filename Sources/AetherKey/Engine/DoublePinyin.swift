@@ -192,8 +192,19 @@ public enum DoublePinyin {
     }
 
     private static func abbreviationWords(for stripped: String) -> [String] {
-        (PinyinLexicon.commonAbbreviations[stripped] ?? [])
+        var result = (PinyinLexicon.commonAbbreviations[stripped] ?? [])
             + Array((PinyinLexicon.weightedAbbreviations[stripped] ?? []).prefix(6))
+        let domains = AetherSettings.shared.enabledDomainLexicons
+        if !domains.isEmpty && stripped.count >= 4 && stripped.count <= 10 {
+            let domainAbbr = DomainLexiconStore.shared.abbreviationMatches(
+                forAbbr: stripped,
+                domains: domains,
+                literaryPriority: AetherSettings.shared.isLiteraryPriorityEnabled,
+                limit: 4
+            )
+            result.append(contentsOf: domainAbbr.map(\.word))
+        }
+        return result
     }
 
     public static func query(_ raw: String, scheme: PinyinScheme, precedingText: String = "") -> [Candidate] {

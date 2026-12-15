@@ -1568,11 +1568,26 @@ enum PinyinContext {
 
     static func preload() { _ = readings.count }
 
-    static func continuations(input: String, precedingText: String) -> [String] {
-        let context = suffix(precedingText)
-        guard !context.isEmpty, input.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "'") }) else { return [] }
-        let code = input.replacingOccurrences(of: "'", with: "")
+    static func continuations(
+        input: String,
+        precedingText: String,
+        domainLexicon: DomainLexiconStore = .shared,
+        enabledDomains: DomainLexiconMask = AetherSettings.shared.enabledDomainLexicons
+    ) -> [String] {
         var result: [String] = []; var seen = Set<String>()
+        if !enabledDomains.intersection(.literary).isEmpty {
+            for nextVerse in domainLexicon.continuationMatches(
+                precedingText: precedingText,
+                input: input,
+                domains: enabledDomains,
+                limit: 4
+            ) where seen.insert(nextVerse).inserted {
+                result.append(nextVerse)
+            }
+        }
+        let context = suffix(precedingText)
+        guard !context.isEmpty, input.allSatisfy({ $0.isASCII && ($0.isLetter || $0 == "'") }) else { return result }
+        let code = input.replacingOccurrences(of: "'", with: "")
         for count in stride(from: context.count, through: 1, by: -1) {
             let prefix = String(context.suffix(count))
             var variants = [""]
@@ -1599,9 +1614,11 @@ public final class PinyinEngine: Sendable {
     private let validPrefixes: Set<String>
     
     private let userLexicon: UserLexicon
+    private let domainLexicon: DomainLexiconStore
 
-    public init(userLexicon: UserLexicon = .shared) {
+    public init(userLexicon: UserLexicon = .shared, domainLexicon: DomainLexiconStore = .shared) {
         self.userLexicon = userLexicon
+        self.domainLexicon = domainLexicon
         var prefixes = Set<String>()
         for s in PinyinLexicon.allSyllables {
             let chars = Array(s)
@@ -1622,6 +1639,7 @@ public final class PinyinEngine: Sendable {
         _ = userLexicon.learnedEntryCount
         PinyinContext.preload()
         _ = PinyinLexicon.weightedAbbreviationEntries.count
+        domainLexicon.preload()
         LanguageModel.shared.preload()
         EnglishMixEngine.shared.preload()
         UModeChaiziEngine.shared.preload()
@@ -1943,7 +1961,7 @@ public final class PinyinEngine: Sendable {
                 if !stack.isEmpty {
                     results.append((node, stack))
                 }
-                if stack.count == 6 { return }
+                if stack.count == 7 { return }
                 for edge in adj[node] {
                     if !edge.isComplete && edge.nextNode != tokenCount { continue }
                     stack.append((edge.syllable, edge.isComplete))
@@ -1965,6 +1983,8 @@ public final class PinyinEngine: Sendable {
         }
 
         let lm = LanguageModel.shared
+        let enabledDomains = AetherSettings.shared.enabledDomainLexicons
+        let literaryPriority = AetherSettings.shared.isLiteraryPriorityEnabled
         let beamWidth = 14
         var beams: [[Path]] = Array(repeating: [], count: adj.count)
         beams[0] = [Path(text: "", lastWord: "", score: 0.0, nonUserScore: 0.0, hasPhrase: false, allGrammarChars: true)]
@@ -2067,6 +2087,22 @@ public final class PinyinEngine: Sendable {
                                 words.append(w)
                             }
                         }
+                        var domainTierMap: [String: (tier: Int, domain: DomainLexiconMask)] = [:]
+                        if !enabledDomains.isEmpty, last.isComplete, span >= 2, span <= 4,
+                           (words.isEmpty || literaryPriority) {
+                            let domainRows = domainLexicon.exactMatches(
+                                forPinyin: key,
+                                domains: enabledDomains,
+                                literaryPriority: literaryPriority,
+                                limit: 3
+                            )
+                            for entry in domainRows where entry.word.count == span {
+                                domainTierMap[entry.word] = (entry.tier, entry.domain)
+                                if seenW.insert(entry.word).inserted {
+                                    words.append(entry.word)
+                                }
+                            }
+                        }
 
                         var validRank = 0
                         for word in words {
@@ -2080,6 +2116,16 @@ public final class PinyinEngine: Sendable {
                                 if !charScores.isEmpty && charScores.allSatisfy({ $0 >= -450.0 }) {
                                     let avgChar = charScores.reduce(0.0, +) / Double(charScores.count)
                                     unigram = max(unigram, min(-540.0, avgChar - 160.0))
+                                }
+                            }
+                            if let dInfo = domainTierMap[word], isOOV {
+                                let isLit = !dInfo.domain.intersection(.literary).isEmpty
+                                if span >= 4 && dInfo.tier == 1 {
+                                    unigram = max(unigram, (literaryPriority && isLit) ? -340.0 : -430.0)
+                                } else if dInfo.tier == 1 {
+                                    unigram = max(unigram, (literaryPriority && isLit) ? -380.0 : -520.0)
+                                } else if span >= 3 && dInfo.tier == 2 {
+                                    unigram = max(unigram, -560.0)
                                 }
                             }
                             let cohesion = Double(span - 1) * 65.0
@@ -2283,9 +2329,16 @@ public final class PinyinEngine: Sendable {
         let stripped = input.replacingOccurrences(of: "'", with: "")
         let hasExplicitApostrophe = input.contains("'")
         let englishMixEnabled = AetherSettings.shared.isEnglishMixEnabled
+        let enabledDomains = AetherSettings.shared.enabledDomainLexicons
+        let literaryPriority = AetherSettings.shared.isLiteraryPriorityEnabled
         
         // Context comes from the text immediately before this composition only.
-        for word in PinyinContext.continuations(input: input, precedingText: precedingText) {
+        for word in PinyinContext.continuations(
+            input: input,
+            precedingText: precedingText,
+            domainLexicon: domainLexicon,
+            enabledDomains: enabledDomains
+        ) {
             addCandidate(word: word)
         }
 
@@ -2325,11 +2378,25 @@ public final class PinyinEngine: Sendable {
         
         // 1. Exact syllable & 51 single/double-syllable collisions + direct phrase lexicon match
         var matchedDirectLexicon = false
+        var matchedDirectDomainExact = false
         let exactPhraseTop = PinyinLexicon.commonPhrases[stripped]?.first(where: { $0.count >= 2 })
+        let domainExactEntries: [DomainLexiconEntry] = enabledDomains.isEmpty
+            ? []
+            : domainLexicon.exactMatches(
+                forPinyin: stripped,
+                domains: enabledDomains,
+                literaryPriority: literaryPriority,
+                limit: 16
+            )
+
         if !hasExplicitApostrophe, PinyinLexicon.initialExpansions[stripped] == nil,
            let characters = PinyinLexicon.syllablesChars[stripped] {
             matchedDirectLexicon = true
-            let collisionPhrases = (PinyinLexicon.commonPhrases[stripped] ?? []).filter { $0.count >= 2 }
+            var collisionPhrases = (PinyinLexicon.commonPhrases[stripped] ?? []).filter { $0.count >= 2 }
+            var collisionSeen = Set(collisionPhrases)
+            for entry in domainExactEntries where entry.word.count >= 2 && entry.tier <= 2 && collisionSeen.insert(entry.word).inserted {
+                collisionPhrases.append(entry.word)
+            }
             if !collisionPhrases.isEmpty {
                 for character in characters.prefix(4) { addCandidate(word: character) }
                 for phrase in collisionPhrases.prefix(6) { addCandidate(word: phrase) }
@@ -2337,6 +2404,18 @@ public final class PinyinEngine: Sendable {
                 for phrase in collisionPhrases.dropFirst(6) { addCandidate(word: phrase) }
             } else {
                 for character in characters { addCandidate(word: character) }
+            }
+        }
+
+        // In Literary Priority mode, surface tier-1 classical/poetry matches ahead of general modern phrases (multi-syllable).
+        let isSingleSyllableExact = !hasExplicitApostrophe
+            && PinyinLexicon.initialExpansions[stripped] == nil
+            && PinyinLexicon.syllablesChars[stripped] != nil
+        if literaryPriority && !isSingleSyllableExact {
+            for entry in domainExactEntries where entry.tier == 1 && !entry.domain.intersection(.literary).isEmpty {
+                matchedDirectLexicon = true
+                matchedDirectDomainExact = true
+                addCandidate(word: entry.word)
             }
         }
 
@@ -2359,9 +2438,30 @@ public final class PinyinEngine: Sendable {
         } else {
             if let phrases = PinyinLexicon.commonPhrases[stripped], !phrases.isEmpty {
                 matchedDirectLexicon = true
-                for word in phrases {
+                // Keep everyday high-frequency phrases at the front, then interleave tier-1 domain matches so
+                // key China places / idioms / classical expressions stay visible on Page 1 without displacing #1.
+                let headCount = min(6, phrases.count)
+                for word in phrases.prefix(headCount) {
                     addCandidate(word: word)
                 }
+                if !isSingleSyllableExact {
+                    for entry in domainExactEntries where entry.tier == 1 {
+                        matchedDirectDomainExact = true
+                        addCandidate(word: entry.word)
+                    }
+                }
+                for word in phrases.dropFirst(headCount) {
+                    addCandidate(word: word)
+                }
+            }
+        }
+
+        // Append remaining exact matches from built-in offline domain lexicon (China places / idioms / classical / poetry).
+        if !domainExactEntries.isEmpty && !isSingleSyllableExact {
+            matchedDirectLexicon = true
+            matchedDirectDomainExact = true
+            for entry in domainExactEntries {
+                addCandidate(word: entry.word)
             }
         }
         
@@ -2388,6 +2488,29 @@ public final class PinyinEngine: Sendable {
             matchedDirectLexicon = true
             for word in phrases {
                 addCandidate(word: word)
+            }
+        }
+
+        // 4-domain-abbr. Initial-letter abbreviations for 4-char idioms & 5-10 char classic poetry / places
+        // (e.g. "yffs" -> "一帆风顺", "cqmyg" -> "床前明月光", "cfplhys" -> "长风破浪会有时").
+        let isLikelyDomainAbbr = !hasExplicitApostrophe
+            && !enabledDomains.isEmpty
+            && stripped.count >= 4 && stripped.count <= 10
+            && tokens.count >= 4
+            && tokens.allSatisfy { !$0.isComplete || $0.text.count == 1 }
+        if isLikelyDomainAbbr {
+            let abbrEntries = domainLexicon.abbreviationMatches(
+                forAbbr: stripped,
+                domains: enabledDomains,
+                literaryPriority: literaryPriority,
+                limit: 6
+            )
+            if !abbrEntries.isEmpty {
+                matchedDirectLexicon = true
+                matchedDirectDomainExact = true
+                for entry in abbrEntries {
+                    addCandidate(word: entry.word)
+                }
             }
         }
 
@@ -2764,11 +2887,11 @@ public final class PinyinEngine: Sendable {
         if englishMixEnabled, stripped.count >= 3, !promotedEnglishPreferFirst, !hasMixedExactPhrase,
            !isSingleSyllableInput, !hasValidLongChineseSentence {
             let exactScore = exactPhraseTop.map { lm.unigramScore(for: $0) } ?? -800.0
-            let isStrongExactChinese = exactPhraseTop != nil && (
+            let isStrongExactChinese = matchedDirectDomainExact || (exactPhraseTop != nil && (
                 exactScore > -520.0
                 || PinyinLexicon.builtinCorePhrases[stripped] != nil
                 || PinyinLexicon.builtinPlacePhrases[stripped] != nil
-            )
+            ))
             if !isStrongExactChinese {
                 let mixedCandidates = EnglishMixEngine.shared.segmentMixedCandidates(for: input) { slice in
                     self.solvePurePinyin(slice)

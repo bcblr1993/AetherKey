@@ -1,0 +1,23 @@
+AetherKey Extended Offline Lexicon - Open Source Data Attributions
+=================================================================
+
+The compiled offline dictionary `Resources/extended_lexicon.sqlite` incorporates
+cleaned and re-indexed subsets of the following open-source datasets:
+
+1. Administrative-divisions-of-China (China provinces, cities, counties/districts,
+   townships/streets, and HK/MO/TW administrative divisions)
+   - Source: https://github.com/modood/Administrative-divisions-of-China
+   - License: MIT License
+
+2. chinese-xinhua (Chinese idioms and authoritative pinyin readings)
+   - Source: https://github.com/pwxcoo/chinese-xinhua
+   - License: MIT License
+
+3. chinese-poetry (Classical Chinese canons, GuWenGuanZhi, Tang/Song/Yuan poetry,
+   Shijing, Chuci, and classic literary anthologies)
+   - Source: https://github.com/chinese-poetry/chinese-poetry
+   - License: MIT License
+
+4. THUOCL (Tsinghua Open Chinese Lexicon - idiom and poem frequency reference)
+   - Source: https://github.com/thunlp/THUOCL
+   - Attribution: Natural Language Processing Lab at Tsinghua University (THUNLP)

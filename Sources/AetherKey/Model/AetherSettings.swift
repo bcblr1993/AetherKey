@@ -176,6 +176,11 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         static let clipboardHistory = "aetherkey.settings.clipboardHistory"
         static let syncFolderPath = "aetherkey.settings.syncFolderPath"
         static let autoSync = "aetherkey.settings.autoSync"
+        static let chinaPlacesLexicon = "aetherkey.settings.domainLexicon.chinaPlaces"
+        static let idiomsLexicon = "aetherkey.settings.domainLexicon.idioms"
+        static let classicalChineseLexicon = "aetherkey.settings.domainLexicon.classicalChinese"
+        static let poetryLexicon = "aetherkey.settings.domainLexicon.poetry"
+        static let literaryPriority = "aetherkey.settings.domainLexicon.literaryPriority"
     }
     
     @Published public var isFourArrowSelectionEnabled: Bool {
@@ -311,6 +316,35 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         didSet { defaults.set(isAutoSyncEnabled, forKey: Keys.autoSync) }
     }
 
+    @Published public var isChinaPlacesLexiconEnabled: Bool {
+        didSet { defaults.set(isChinaPlacesLexiconEnabled, forKey: Keys.chinaPlacesLexicon) }
+    }
+
+    @Published public var isIdiomsLexiconEnabled: Bool {
+        didSet { defaults.set(isIdiomsLexiconEnabled, forKey: Keys.idiomsLexicon) }
+    }
+
+    @Published public var isClassicalChineseLexiconEnabled: Bool {
+        didSet { defaults.set(isClassicalChineseLexiconEnabled, forKey: Keys.classicalChineseLexicon) }
+    }
+
+    @Published public var isPoetryLexiconEnabled: Bool {
+        didSet { defaults.set(isPoetryLexiconEnabled, forKey: Keys.poetryLexicon) }
+    }
+
+    @Published public var isLiteraryPriorityEnabled: Bool {
+        didSet { defaults.set(isLiteraryPriorityEnabled, forKey: Keys.literaryPriority) }
+    }
+
+    public var enabledDomainLexicons: DomainLexiconMask {
+        var mask: DomainLexiconMask = []
+        if isChinaPlacesLexiconEnabled { mask.insert(.chinaPlaces) }
+        if isIdiomsLexiconEnabled { mask.insert(.idioms) }
+        if isClassicalChineseLexiconEnabled { mask.insert(.classicalChinese) }
+        if isPoetryLexiconEnabled { mask.insert(.poetry) }
+        return mask
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.isFourArrowSelectionEnabled = defaults.bool(forKey: Keys.fourArrowSelection)
@@ -343,6 +377,21 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         }
         if defaults.object(forKey: Keys.clipboardHistory) == nil {
             defaults.set(true, forKey: Keys.clipboardHistory)
+        }
+        if defaults.object(forKey: Keys.chinaPlacesLexicon) == nil {
+            defaults.set(true, forKey: Keys.chinaPlacesLexicon)
+        }
+        if defaults.object(forKey: Keys.idiomsLexicon) == nil {
+            defaults.set(true, forKey: Keys.idiomsLexicon)
+        }
+        if defaults.object(forKey: Keys.classicalChineseLexicon) == nil {
+            defaults.set(true, forKey: Keys.classicalChineseLexicon)
+        }
+        if defaults.object(forKey: Keys.poetryLexicon) == nil {
+            defaults.set(true, forKey: Keys.poetryLexicon)
+        }
+        if defaults.object(forKey: Keys.literaryPriority) == nil {
+            defaults.set(false, forKey: Keys.literaryPriority)
         }
         
         self.isPanguSpacingEnabled = defaults.bool(forKey: Keys.panguSpacing)
@@ -405,6 +454,11 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         self.isClipboardHistoryEnabled = defaults.bool(forKey: Keys.clipboardHistory)
         self.syncFolderPath = defaults.string(forKey: Keys.syncFolderPath) ?? ""
         self.isAutoSyncEnabled = defaults.bool(forKey: Keys.autoSync)
+        self.isChinaPlacesLexiconEnabled = defaults.bool(forKey: Keys.chinaPlacesLexicon)
+        self.isIdiomsLexiconEnabled = defaults.bool(forKey: Keys.idiomsLexicon)
+        self.isClassicalChineseLexiconEnabled = defaults.bool(forKey: Keys.classicalChineseLexicon)
+        self.isPoetryLexiconEnabled = defaults.bool(forKey: Keys.poetryLexicon)
+        self.isLiteraryPriorityEnabled = defaults.bool(forKey: Keys.literaryPriority)
     }
 
     public func appDefaultMode(for bundleIdentifier: String) -> AppDefaultInputMode? {
@@ -455,6 +509,11 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         isClipboardHistoryEnabled = true
         syncFolderPath = ""
         isAutoSyncEnabled = false
+        isChinaPlacesLexiconEnabled = true
+        isIdiomsLexiconEnabled = true
+        isClassicalChineseLexiconEnabled = true
+        isPoetryLexiconEnabled = true
+        isLiteraryPriorityEnabled = false
     }
 
     private static func clampedPageSize(_ value: Int) -> Int {

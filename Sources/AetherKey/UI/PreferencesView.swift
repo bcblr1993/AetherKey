@@ -729,7 +729,9 @@ public struct PreferencesView: View {
                 }
                 .padding(20)
             }
-            
+
+            domainLexiconCard
+
             PreferencesCard() {
                 VStack(alignment: .leading, spacing: 12) {
                     Label("自定义短语", systemImage: "plus.bubble.fill")
@@ -873,6 +875,74 @@ public struct PreferencesView: View {
             quickSnippetsCard
             clipboardHistoryCard
             syncSettingsCard
+        }
+    }
+
+    private var domainLexiconCard: some View {
+        let store = DomainLexiconStore.shared
+        let placesCount = store.entryCount(for: .chinaPlaces)
+        let idiomsCount = store.entryCount(for: .idioms)
+        let classicalCount = store.entryCount(for: .classicalChinese)
+        let poetryCount = store.entryCount(for: .poetry)
+
+        return PreferencesCard {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("内置离线领域词库", systemImage: "books.vertical.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    if store.isAvailable {
+                        Text("已内置 · 全离线")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Text("基于系统只读索引按需读取，无需联网且不影响启动速度；短词默认保持日常词优先，四字成语与长诗句全拼直出。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if placesCount + idiomsCount + classicalCount + poetryCount > 0 {
+                    HStack(spacing: 12) {
+                        statBox(value: placesCount.formatted(), label: "中国地名")
+                        statBox(value: idiomsCount.formatted(), label: "成语词条")
+                        statBox(value: classicalCount.formatted(), label: "文言文词句")
+                        statBox(value: poetryCount.formatted(), label: "古诗词名句")
+                    }
+                }
+
+                settingToggleRow(
+                    title: "中国全地区地名",
+                    desc: "涵盖省、市、县区、乡镇街道、港澳台与知名景区商圈，内置多音字地名校准。",
+                    isOn: $settings.isChinaPlacesLexiconEnabled
+                )
+                settingToggleRow(
+                    title: "成语大全",
+                    desc: "覆盖 3 万余条成语，支持常见异读兼容及高频四字成语声母简拼（如 yffs）。",
+                    isOn: $settings.isIdiomsLexiconEnabled
+                )
+                settingToggleRow(
+                    title: "文言文词汇与名句",
+                    desc: "覆盖高频文言虚实词搭配及《论语》《古文观止》等经典名篇名句。",
+                    isOn: $settings.isClassicalChineseLexiconEnabled
+                )
+                settingToggleRow(
+                    title: "古诗词名句与上下句续写",
+                    desc: "覆盖唐诗宋词元曲诗经楚辞经典名句，支持古今异读、长句简拼与上下句联想。",
+                    isOn: $settings.isPoetryLexiconEnabled
+                )
+
+                Divider()
+
+                settingToggleRow(
+                    title: "文言 / 古风优先排序",
+                    desc: "写作古风文案或文史内容时开启，将文言文与诗词候选优先排在现代白话词之前。",
+                    isOn: $settings.isLiteraryPriorityEnabled
+                )
+            }
+            .padding(20)
         }
     }
 

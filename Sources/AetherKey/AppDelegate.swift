@@ -25,9 +25,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationDidFinishLaunching(_ notification: Notification) {
         Self.clearLegacyStatusItemDefaults()
 
-        // Pre-warm the 530k+ lexicon, language model, English mix, U-mode chaizi & Wubi table in background
+        // Pre-warm the 530k+ lexicon, domain SQLite store, language model, English mix, U-mode chaizi & Wubi table in background
         DispatchQueue.global(qos: .userInitiated).async {
             PinyinEngine.shared.preload()
+            DomainLexiconStore.shared.preload()
             LanguageModel.shared.preload()
             EnglishMixEngine.shared.preload()
             UModeChaiziEngine.shared.preload()
