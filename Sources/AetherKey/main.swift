@@ -12,25 +12,13 @@ var server: IMKServer?
 var appDelegate: AppDelegate?
 
 if !isTesting {
+    EngineWarmup.start()
     let bundleID = Bundle.main.bundleIdentifier ?? "com.aethernative.inputmethod.AetherKey"
-    let bundleURL = Bundle.main.bundleURL
-    var didRefreshBundleOnLaunch = false
-    if InputMethodRegistrar.isInstalledInputMethodPath(bundleURL),
-       let fingerprint = InputMethodRegistrar.bundleFingerprint(at: bundleURL),
-       InputMethodRegistrar.shouldRefreshForBundleChange(
-           currentFingerprint: fingerprint,
-           lastRecordedFingerprint: InputMethodRegistrar.lastRecordedFingerprint()
-       ) {
-        InputMethodRegistrar.recordRegisteredFingerprint(fingerprint)
-        InputMethodRegistrar.prepareFreshSystemAgentsSynchronously(bundleURL: bundleURL)
-        didRefreshBundleOnLaunch = true
-    }
-
     let kConnectionName = (Bundle.main.infoDictionary?["InputMethodConnectionName"] as? String) ?? "\(bundleID)_Connection"
 
     server = IMKServer(name: kConnectionName, bundleIdentifier: bundleID)
 
-    let delegate = AppDelegate(didRefreshBundleOnLaunch: didRefreshBundleOnLaunch)
+    let delegate = AppDelegate()
     appDelegate = delegate
     app.delegate = delegate
 }

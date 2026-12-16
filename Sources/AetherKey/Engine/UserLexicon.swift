@@ -85,11 +85,10 @@ public final class UserLexicon: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !word.isEmpty else { return }
         
+        let learn = AetherSettings.shared.isUserLearningEnabled && Self.isValidLearnableEntry(key: key, word: word)
         lock.lock()
         totalCommittedCharsCount += word.count
-        if AetherSettings.shared.isUserLearningEnabled,
-           !(forgottenWords[key] ?? []).contains(word),
-           Self.isValidLearnableEntry(key: key, word: word) {
+        if learn, !(forgottenWords[key] ?? []).contains(word) {
             var wordMap = frequencyTable[key] ?? [:]
             wordMap[word, default: 0] += 1
             frequencyTable[key] = wordMap
@@ -194,6 +193,7 @@ public final class UserLexicon: @unchecked Sendable {
     /// Returns user-preferred words for the given normalized pinyin key, sorted by descending frequency.
     public func preferredWords(for key: String) -> [String] {
         let normalized = key.lowercased().replacingOccurrences(of: "'", with: "")
+        let learningEnabled = AetherSettings.shared.isUserLearningEnabled
         lock.lock()
         defer { lock.unlock() }
         
@@ -207,7 +207,7 @@ public final class UserLexicon: @unchecked Sendable {
             }
         }
         
-        if AetherSettings.shared.isUserLearningEnabled,
+        if learningEnabled,
            (normalized.count > 1 || normalized.hasPrefix("wubi86:") || ["a", "o", "e"].contains(normalized)),
            let freqMap = frequencyTable[normalized] {
             let sorted = freqMap.sorted { a, b in

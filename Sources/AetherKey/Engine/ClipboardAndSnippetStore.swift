@@ -309,13 +309,14 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     }
 
     public func startMonitoring() {
+        let generalName = NSPasteboard.general.name.rawValue
+        let changeCount = NSPasteboard.general.changeCount
         lock.lock()
         if monitorTimer != nil {
             lock.unlock()
             return
         }
-        let generalName = NSPasteboard.general.name.rawValue
-        lastChangeCounts[generalName] = NSPasteboard.general.changeCount
+        lastChangeCounts[generalName] = changeCount
 
         let timer = DispatchSource.makeTimerSource(queue: monitorQueue)
         timer.schedule(deadline: .now() + .milliseconds(750), repeating: .milliseconds(750), leeway: .milliseconds(200))

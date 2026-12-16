@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 import InputMethodKit
+import OSLog
 
 /// Global shared candidate panel instance
 @MainActor
@@ -30,6 +31,7 @@ public enum CandidatePanelHolder {
 /// Shift toggle, and AetherNative Liquid Glass visual aesthetics.
 @objc(AetherInputController)
 public final class AetherInputController: IMKInputController, @unchecked Sendable {
+    private static let lifecycleLog = Logger(subsystem: "com.aethernative.inputmethod.AetherKey", category: "IMKLifecycle")
 
     // MARK: - State Management
     @MainActor public private(set) static weak var currentActive: AetherInputController?
@@ -76,6 +78,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private var committedContextEnd: Int?
     private var lastCompositionCaretRect: NSRect?
     private var compositionGeneration: Int = 0
+    private var pendingGeneration: Int?
+    var pendingWarmup: @Sendable () -> DispatchGroup? = { EngineWarmup.pending }
     private let punctuation = SmartPunctuation()
 
     internal var caretBacktrackHandler: (() -> Bool)? = nil
@@ -93,6 +97,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     public override func activateServer(_ sender: Any!) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer {
+            let microseconds = (DispatchTime.now().uptimeNanoseconds - start) / 1000
+            Self.lifecycleLog.debug("activateServer elapsed_us=\(microseconds, privacy: .public)")
+        }
         super.activateServer(sender)
         let clientChanged = activeClient !== (sender as AnyObject?)
         self.activeClient = sender as AnyObject?
@@ -115,6 +124,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     public override func deactivateServer(_ sender: Any!) {
+        let start = DispatchTime.now().uptimeNanoseconds
+        defer {
+            let microseconds = (DispatchTime.now().uptimeNanoseconds - start) / 1000
+            Self.lifecycleLog.debug("deactivateServer elapsed_us=\(microseconds, privacy: .public)")
+        }
         shiftPressTime = 0
         shiftSoleModifier = false
         shiftDisqualifiedUntilAllReleased = false
@@ -165,11 +179,17 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         let menu = NSMenu(title: "AetherKey")
         let settings = AetherSettings.shared
 
-        let dictionaryTitle = settings.pinyinScheme == .wubi86
-            ? "五笔 86 · \(WubiEngine.shared.entryCount.formatted()) 条编码"
-            : "\(PinyinLexicon.entryCount.formatted()) 条拼音词库"
+        let dictionaryTitle: String
+        if pendingWarmup() != nil {
+            dictionaryTitle = "词库加载中…"
+        } else {
+            let count = settings.pinyinScheme == .wubi86
+                ? "五笔 86 · \(WubiEngine.shared.entryCount.formatted()) 条编码"
+                : "\(PinyinLexicon.entryCount.formatted()) 条拼音词库"
+            dictionaryTitle = "\(count) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)"
+        }
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.0.1") · \(dictionaryTitle) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.1.1") · \(dictionaryTitle)",
             action: nil,
             keyEquivalent: ""
         )
@@ -746,7 +766,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         // Intercept navigation/commit keys while floating ToolboxPanel is visible and composition buffer is empty
-        if buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.isPanelVisible }) {
+        if buffer.isEmpty && ToolboxPanelHolder.visibleTab != nil {
             if handleToolboxKeyEvent(keyCode: keyCode, characters: resolvedChars, bareModifiers: bareModifiers) {
                 return true
             }
@@ -985,7 +1005,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         guard let aSelector else { return false }
 
         if buffer.isEmpty {
-            guard onMainActorSync({ ToolboxPanelHolder.isPanelVisible }) else { return false }
+            guard ToolboxPanelHolder.visibleTab != nil else { return false }
             switch aSelector {
             case #selector(NSResponder.cancelOperation(_:)):
                 return handleToolboxKeyEvent(keyCode: 53, characters: nil, bareModifiers: [])
@@ -1133,7 +1153,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
         synchronizeManualMode(client: sender)
 
-        let toolboxVisibleAtStart = buffer.isEmpty && onMainActorSync({ ToolboxPanelHolder.isPanelVisible })
+        let toolboxVisibleAtStart = buffer.isEmpty && ToolboxPanelHolder.visibleTab != nil
         if inputMode == .english && buffer.isEmpty && !toolboxVisibleAtStart {
             let visible = string.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
             if !visible.isEmpty {
@@ -1147,7 +1167,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         for char in string {
             let charStr = String(char)
             if buffer.isEmpty {
-                if onMainActorSync({ ToolboxPanelHolder.isPanelVisible }),
+                if ToolboxPanelHolder.visibleTab != nil,
                    handleToolboxTextCharacter(char) {
                     handled = true
                     continue
@@ -1559,7 +1579,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     private var compositionBoundaries: [Int] {
-        if compositionScheme == .wubi86 || isUModeComposition { return Array(1...max(1, buffer.count)) }
+        if pendingWarmup() != nil || compositionScheme == .wubi86 || isUModeComposition { return Array(1...max(1, buffer.count)) }
         if compositionScheme == .full || isCalculatorComposition {
             return PinyinEngine.shared.segmentTokens(rawInput: buffer).map(\.rawEndOffset)
         }
@@ -1760,17 +1780,6 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
     }
 
-    @discardableResult
-    private func onMainActorSync<T: Sendable>(_ block: @MainActor () -> T) -> T {
-        if Thread.isMainThread {
-            return MainActor.assumeIsolated { block() }
-        } else {
-            return DispatchQueue.main.sync {
-                MainActor.assumeIsolated { block() }
-            }
-        }
-    }
-
     // Hosts can reuse an already-active controller or deliver input without
     // activateServer. Read the application's latest explicit choice at entry.
     // Preserve an in-progress composition (including calculator mode).
@@ -1808,9 +1817,10 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     private static func clearManualMode(for client: Any?, bundleIdentifier: String? = nil) {
+        let id = clientIdentifier(for: client)
         manualModeLock.lock()
         defer { manualModeLock.unlock() }
-        if let id = clientIdentifier(for: client) {
+        if let id {
             manualModeOverrides.removeValue(forKey: id)
         }
         if let bundle = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !bundle.isEmpty {
@@ -2086,6 +2096,23 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             resetComposition(client: client)
             return
         }
+
+        // Echo raw input immediately. Refresh only the still-active composition.
+        if let warmup = pendingWarmup() {
+            let generation = compositionGeneration
+            if pendingGeneration != generation {
+                pendingGeneration = generation
+                warmup.notify(queue: .main) { [weak self, weak client = activeClient] in
+                    guard let self, let client, self.activeClient === client,
+                          self.pendingGeneration == generation,
+                          self.compositionGeneration == generation, !self.buffer.isEmpty else { return }
+                    self.updateCandidates(client: client)
+                }
+            }
+            updateClientMarkedText(client: client)
+            return
+        }
+        pendingGeneration = nil
 
         if isCalculatorComposition && buffer.count > 1 {
             inputMode = .vMode
@@ -2472,14 +2499,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     private func toggleToolbox(tab: ToolboxTab, client: Any?) {
-        let shouldDismiss = onMainActorSync {
-            ToolboxPanelHolder.isPanelVisible && ToolboxPanelHolder.shared.state.activeTab == tab
-        }
-        if shouldDismiss {
-            onMainActorSync {
-                ToolboxPanelHolder.dismissIfCreated()
-                return true
-            }
+        if ToolboxPanelHolder.visibleTab == tab {
+            onMainActor { ToolboxPanelHolder.dismissIfCreated() }
         } else {
             openToolbox(tab: tab, client: client)
         }
@@ -2561,29 +2582,30 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private func handleToolboxKeyEvent(keyCode: UInt16, characters: String?, bareModifiers: NSEvent.ModifierFlags) -> Bool {
         switch keyCode {
         case 53: // Esc
-            onMainActorSync {
-                ToolboxPanelHolder.shared.dismiss()
-                return true
+            onMainActor {
+                guard let panel = ToolboxPanelHolder.visiblePanel else { return }
+                panel.dismiss()
             }
             return true
         case 126: // Up
-            onMainActorSync {
-                ToolboxPanelHolder.shared.moveSelection(delta: -1)
-                return true
+            onMainActor {
+                guard let panel = ToolboxPanelHolder.visiblePanel else { return }
+                panel.moveSelection(delta: -1)
             }
             return true
         case 125: // Down
-            onMainActorSync {
-                ToolboxPanelHolder.shared.moveSelection(delta: 1)
-                return true
+            onMainActor {
+                guard let panel = ToolboxPanelHolder.visiblePanel else { return }
+                panel.moveSelection(delta: 1)
             }
             return true
         case 48: // Tab -> cycle .snippets / .clipboard / .symbols
             let reverse = (bareModifiers == [.shift]) || (characters == "\u{19}" && bareModifiers.isEmpty)
             guard bareModifiers.isEmpty || bareModifiers == [.shift] else { return false }
-            onMainActorSync {
+            onMainActor {
+                guard let panel = ToolboxPanelHolder.visiblePanel else { return }
                 let tabs = ToolboxTab.allCases
-                let state = ToolboxPanelHolder.shared.state
+                let state = panel.state
                 if let currentIdx = tabs.firstIndex(of: state.activeTab) {
                     let nextIdx = reverse
                         ? (currentIdx - 1 + tabs.count) % tabs.count
@@ -2594,14 +2616,13 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                         state.onRefresh?()
                     }
                 }
-                return true
             }
             return true
         case 36, 76, 49: // Return / Enter / Space
             guard bareModifiers.isEmpty else { return false }
-            onMainActorSync {
-                _ = ToolboxPanelHolder.shared.commitSelected()
-                return true
+            onMainActor {
+                guard let panel = ToolboxPanelHolder.visiblePanel else { return }
+                _ = panel.commitSelected()
             }
             return true
         default:
@@ -2609,9 +2630,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                let ch = characters?.first,
                let digit = ch.wholeNumberValue,
                (1...9).contains(digit) {
-                onMainActorSync {
-                    _ = ToolboxPanelHolder.shared.commitNumber(digit)
-                    return true
+                onMainActor {
+                    guard let panel = ToolboxPanelHolder.visiblePanel else { return }
+                    _ = panel.commitNumber(digit)
                 }
                 return true
             }

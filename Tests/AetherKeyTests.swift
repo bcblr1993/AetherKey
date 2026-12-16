@@ -977,6 +977,58 @@ struct AetherKeyEngineTests {
 
 @Suite("Composition editing and persistent candidate preferences", .serialized)
 struct CompositionEditingTests {
+    @Test @MainActor
+    func typingDuringWarmupDoesNotReviveCommittedText() async throws {
+        let client = MockTextInputClient()
+        let controller = try #require(AetherInputController(server: nil, delegate: nil, client: client))
+        let group = DispatchGroup()
+        group.enter()
+        controller.pendingWarmup = { group }
+        controller.activateServer(client)
+        #expect(controller.menu().item(at: 0)?.title.contains("加载中") == true)
+        #expect(controller.handle(makeKeyEvent(char: "n", keyCode: 45), client: client))
+        #expect(client.markedText == "n")
+        controller.commitComposition(client)
+        controller.pendingWarmup = { nil }
+        group.leave()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(client.insertedText == "n")
+        #expect(client.markedText.isEmpty)
+        controller.deactivateServer(client)
+    }
+
+    // Run this selector alone in a fresh test host before each release.
+    @Test @MainActor
+    func coldIMKLifecycle() throws {
+        let client = MockTextInputClient()
+        client.mockBundleIdentifier = "test.cold.\(UUID())"
+        let controller = try #require(AetherInputController(server: nil, delegate: nil, client: client))
+        controller.activateServer(client)
+        #expect(controller.handle(makeKeyEvent(char: "n", keyCode: 45), client: client))
+        #expect(!client.markedText.isEmpty)
+        controller.commitComposition(client)
+        #expect(!client.insertedText.isEmpty)
+        controller.deactivateServer(client)
+        #expect(client.markedText.isEmpty)
+    }
+
+    @Test @MainActor
+    func toolboxCallbackDoesNotWaitForMainThread() throws {
+        let client = MockTextInputClient()
+        let controller = try #require(AetherInputController(server: nil, delegate: nil, client: client))
+        ToolboxPanelHolder.dismissIfCreated()
+        let done = DispatchGroup()
+        done.enter()
+        DispatchQueue.global().async {
+            defer { done.leave() }
+            _ = controller.didCommand(by: #selector(NSResponder.moveDown(_:)), client: client)
+        }
+        // Simulate a busy main thread. A sync hop would time out here.
+        #expect(done.wait(timeout: .now() + 1) == .success)
+    }
+
     @Test("Manual mode reaches existing and unactivated host controllers")
     @MainActor
     func manualModeSynchronizesWithoutActivation() async throws {

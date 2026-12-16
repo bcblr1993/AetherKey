@@ -1,3 +1,4 @@
+import os
 import AppKit
 import SwiftUI
 import QuartzCore
@@ -391,7 +392,10 @@ public final class ToolboxPanelState: ObservableObject {
 
     @Published public var activeTab: ToolboxTab = .snippets {
         didSet {
-            if oldValue != activeTab { selectedIndex = 0 }
+            if oldValue != activeTab {
+                selectedIndex = 0
+                if isVisible { onVisibilityChange?(activeTab) }
+            }
         }
     }
     @Published public var searchQuery: String = "" {
@@ -411,7 +415,10 @@ public final class ToolboxPanelState: ObservableObject {
     @Published public var clipboardItems: [ToolboxClipboardItem] = [] {
         didSet { clampSelectionIfNeeded() }
     }
-    @Published public var isVisible: Bool = false
+    fileprivate var onVisibilityChange: ((ToolboxTab?) -> Void)?
+    @Published public var isVisible: Bool = false {
+        didSet { onVisibilityChange?(isVisible ? activeTab : nil) }
+    }
 
     @Published var panelSize: NSSize = NSSize(width: 392, height: 420)
 
@@ -491,10 +498,17 @@ public final class ToolboxPanelState: ObservableObject {
 @MainActor
 public enum ToolboxPanelHolder {
     private static var _shared: ToolboxPanel?
+    // IMK may query visibility from a worker while the main thread awaits IMK.
+    private nonisolated static let snapshot = OSAllocatedUnfairLock<ToolboxTab?>(initialState: nil)
+    nonisolated static var visibleTab: ToolboxTab? { snapshot.withLock { $0 } }
+    static var visiblePanel: ToolboxPanel? { isPanelVisible ? _shared : nil }
 
     public static var shared: ToolboxPanel {
         if let existing = _shared { return existing }
         let panel = ToolboxPanel()
+        panel.state.onVisibilityChange = { tab in
+            snapshot.withLock { $0 = tab }
+        }
         _shared = panel
         return panel
     }

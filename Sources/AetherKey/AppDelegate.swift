@@ -1,16 +1,31 @@
 import AppKit
 import Carbon
+import os
 import Combine
+
+/// Publish readiness without making IMK wait on a lexicon initializer.
+enum EngineWarmup {
+    private static let state = OSAllocatedUnfairLock<DispatchGroup?>(initialState: nil)
+    static var pending: DispatchGroup? { state.withLock { $0 } }
+
+    static func start() {
+        let group = DispatchGroup()
+        group.enter()
+        state.withLock { $0 = group }
+        DispatchQueue.global(qos: .userInitiated).async {
+            PinyinEngine.shared.preload()
+            _ = WubiEngine.shared.entryCount
+            _ = QuickSnippetStore.shared
+            _ = EmojiLexicon.primaryMatches(for: "nihao")
+            state.withLock { $0 = nil }
+            group.leave()
+        }
+    }
+}
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
-    private let didRefreshBundleOnLaunch: Bool
-
-    public init(didRefreshBundleOnLaunch: Bool = false) {
-        self.didRefreshBundleOnLaunch = didRefreshBundleOnLaunch
-        super.init()
-    }
 
     /// Removes legacy standalone `NSStatusItem` defaults left over from pre-2.0.4 builds
     /// so macOS merges AetherKey exclusively into the system Input Menu dropdown.
@@ -19,21 +34,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         defaults.removeObject(forKey: "NSStatusItem Preferred Position Item-0")
         defaults.removeObject(forKey: "NSStatusItem Visible Item-0")
         defaults.removeObject(forKey: "aetherkey.settings.alwaysShowMenuBarIcon")
-        defaults.synchronize()
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         Self.clearLegacyStatusItemDefaults()
 
-        // Pre-warm the 530k+ lexicon, domain SQLite store, language model, English mix, U-mode chaizi & Wubi table in background
-        DispatchQueue.global(qos: .userInitiated).async {
-            PinyinEngine.shared.preload()
-            DomainLexiconStore.shared.preload()
-            LanguageModel.shared.preload()
-            EnglishMixEngine.shared.preload()
-            UModeChaiziEngine.shared.preload()
-            _ = WubiEngine.shared.entryCount
-        }
         invalidateIntlFileCacheModificationPasteboard()
         LoginItemController.shared.start()
         UpdateController.shared.start()
@@ -43,13 +48,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = try? LexiconSyncManager.shared.syncNow()
             }
         }
-        if didRefreshBundleOnLaunch {
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(400))
+        let url = Bundle.main.bundleURL
+        Task {
+            let refreshed = await Task.detached(priority: .utility) {
+                guard InputMethodRegistrar.isInstalledInputMethodPath(url),
+                      let fingerprint = InputMethodRegistrar.bundleFingerprint(at: url),
+                      InputMethodRegistrar.shouldRefreshForBundleChange(
+                        currentFingerprint: fingerprint,
+                        lastRecordedFingerprint: InputMethodRegistrar.lastRecordedFingerprint()
+                      ) else { return false }
+                InputMethodRegistrar.registerWithLaunchServices(bundleURL: url)
+                InputMethodRegistrar.recordRegisteredFingerprint(fingerprint)
+                return true
+            }.value
+            if refreshed {
                 _ = await InputMethodRegistrar.registerAndCycleEnable(
-                    bundleURL: Bundle.main.bundleURL,
-                    forceCycleEnable: false,
-                    selectAfterEnable: true
+                    bundleURL: url, forceCycleEnable: false, selectAfterEnable: false
                 )
             }
         }

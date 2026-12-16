@@ -144,7 +144,15 @@ public enum SwitchToEnglishBufferAction: String, CaseIterable, Codable, Sendable
 
 /// Centralized user preferences and runtime configuration for AetherKey.
 public final class AetherSettings: ObservableObject, @unchecked Sendable {
-    public static let shared = AetherSettings()
+    public static let shared: AetherSettings = {
+        #if DEBUG
+        if NSClassFromString("XCTestCase") != nil {
+            let suite = "com.aethernative.AetherKey.tests.\(ProcessInfo.processInfo.processIdentifier)"
+            return AetherSettings(defaults: UserDefaults(suiteName: suite)!)
+        }
+        #endif
+        return AetherSettings()
+    }()
     
     private let defaults: UserDefaults
     

@@ -269,14 +269,6 @@ public enum InputMethodRegistrar {
         }
     }
 
-    /// Synchronous pre-`IMKServer` preparation used at launch when the bundle fingerprint changed.
-    public static func prepareFreshSystemAgentsSynchronously(bundleURL: URL) {
-        invalidateIntlFileCache()
-        registerWithLaunchServices(bundleURL: bundleURL)
-        restartStaleSystemInputAgentsSynchronously()
-        _ = TISRegisterInputSource(bundleURL as CFURL)
-    }
-
     // MARK: - Carbon TIS Operations (@MainActor)
 
     @MainActor

@@ -49,7 +49,7 @@ public struct DomainLexiconEntry: Sendable, Equatable {
 public final class DomainLexiconStore: @unchecked Sendable {
     public static let shared = DomainLexiconStore()
 
-    private static let transientDestructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    private static var transientDestructor: sqlite3_destructor_type { unsafeBitCast(-1, to: sqlite3_destructor_type.self) }
 
     private static let sourceRoot: URL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()

@@ -4,10 +4,10 @@ import Sparkle
 
 /// Updates only the installed input-method bundle; dictionaries live outside it.
 @MainActor
-public final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate {
+public final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, @MainActor SPUStandardUserDriverDelegate {
     public static let shared = UpdateController()
     public static let checkInterval: TimeInterval = 6 * 60 * 60
-    public static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.1.0" }
+    public static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.1.1" }
     public enum State { case notChecked, checking, current, available, failed }
     private var controller: SPUStandardUpdaterController?
     private var cancellables = Set<AnyCancellable>()
@@ -23,9 +23,42 @@ public final class UpdateController: NSObject, ObservableObject, SPUUpdaterDeleg
         }
     }
 
+    private var reminder: NSStatusItem?
+    public var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    public func standardUserDriverWillHandleShowingUpdate(
+        _ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState
+    ) {
+        guard !state.userInitiated, reminder == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: "AetherKey 有可用更新")
+        item.button?.toolTip = "查看 AetherKey \(update.displayVersionString) 更新"
+        item.button?.target = self
+        item.button?.action = #selector(showScheduledUpdate)
+        reminder = item
+    }
+
+    @objc private func showScheduledUpdate() {
+        NSApp.activate(ignoringOtherApps: true)
+        controller?.checkForUpdates(nil)
+    }
+
+    public func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
+        removeReminder()
+    }
+
+    public func standardUserDriverWillFinishUpdateSession() {
+        removeReminder()
+    }
+
+    private func removeReminder() {
+        if let reminder { NSStatusBar.system.removeStatusItem(reminder) }
+        reminder = nil
+    }
+
     public func start() {
         guard controller == nil else { return }
-        let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
+        let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: self)
         self.controller = controller
         controller.updater.updateCheckInterval = Self.checkInterval
         canCheckForUpdates = controller.updater.canCheckForUpdates
