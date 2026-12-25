@@ -293,6 +293,8 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     private let storageURL: URL
     private let maxItems: Int
     private let monitorQueue = DispatchQueue(label: "com.aethernative.AetherKey.clipboard-monitor", qos: .utility)
+    private let saveQueue = DispatchQueue(label: "com.aethernative.AetherKey.clipboard-save", qos: .utility)
+    private let persistAsynchronously: Bool
     private var monitorTimer: DispatchSourceTimer?
     private var lastChangeCounts: [String: Int] = [:]
 
@@ -301,7 +303,17 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     public init(storageURL: URL? = nil, maxItems: Int = 50) {
         self.storageURL = storageURL ?? Self.defaultStorageURL
         self.maxItems = max(1, maxItems)
+        let env = ProcessInfo.processInfo.environment
+        let isTest = env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil
+            || env["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+        self.persistAsynchronously = (storageURL == nil && !isTest)
         loadFromDisk()
+    }
+
+    public func flushPendingWrites() {
+        saveQueue.sync {}
     }
 
     deinit {
@@ -319,7 +331,7 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
         lastChangeCounts[generalName] = changeCount
 
         let timer = DispatchSource.makeTimerSource(queue: monitorQueue)
-        timer.schedule(deadline: .now() + .milliseconds(750), repeating: .milliseconds(750), leeway: .milliseconds(200))
+        timer.schedule(deadline: .now() + .milliseconds(1200), repeating: .milliseconds(1200), leeway: .milliseconds(400))
         timer.setEventHandler { [weak self] in
             self?.capturePasteboardIfNeeded(.general)
         }
@@ -477,12 +489,20 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     }
 
     private func persistLocked(_ snapshot: [ClipboardItem]) {
-        let dir = storageURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        if let data = try? encoder.encode(snapshot) {
-            try? data.write(to: storageURL, options: .atomic)
+        let url = storageURL
+        let writeBlock: @Sendable () -> Void = {
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            if let data = try? encoder.encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+        if persistAsynchronously {
+            saveQueue.async(execute: writeBlock)
+        } else {
+            writeBlock()
         }
     }
 }

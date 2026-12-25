@@ -1109,7 +1109,55 @@ public enum PinyinLexicon {
         "zhinengti": ["智能体"],
         "shujuku": ["数据库"],
         "fuwuqi": ["服务器"],
-        "ruanjiangongcheng": ["软件工程"]
+        "ruanjiangongcheng": ["软件工程"],
+        "bangwo": ["帮我"],
+        "nibangwo": ["你帮我"],
+        "wozhege": ["我这个"],
+        "nizhijie": ["你直接"],
+        "ninkanxia": ["您看下"],
+        "meimaobing": ["没毛病"],
+        "bujiaban": ["不加班"],
+        "xiangeiwo": ["先给我"],
+        "wojintian": ["我今天"],
+        "weiqianduan": ["微前端"],
+        "ziyingyong": ["子应用"],
+        "kanyixia": ["看一下"],
+        "kanxia": ["看下"],
+        "fangdao": ["放到", "防盗"],
+        "yijian": ["意见", "一键", "一件"],
+        "duanlian": ["锻炼", "断联"]
+    ]
+
+    /// Modern everyday chat & software-engineering phrases that intentionally take #1
+    /// over archaic or lower-frequency homophones in legacy corpus tables.
+    public static let builtinPreferredFirstPhrases: [String: [String]] = [
+        "doushi": ["都是", "斗士", "斗室"],
+        "weixin": ["微信", "威信"],
+        "youxi": ["游戏", "有戏"],
+        "shide": ["是的", "使得", "似的"],
+        "shiba": ["是吧", "十八"],
+        "ganma": ["干嘛", "干吗", "干妈"],
+        "meishi": ["没事", "美食"],
+        "shishi": ["试试", "实时", "事实", "实施"],
+        "zale": ["咋了", "砸了"],
+        "haixing": ["还行", "海星"],
+        "woxian": ["我先", "我县"],
+        "shoudao": ["收到", "受到"],
+        "shangwu": ["上午", "商务"],
+        "tuichu": ["退出", "推出"],
+        "shangxian": ["上线", "上限"],
+        "yichang": ["异常", "一场"],
+        "yihui": ["一会", "一回"],
+        "guanka": ["关卡", "管卡"],
+        "benji": ["本机", "本级", "本季"],
+        "yunwei": ["运维", "韵味"],
+        "qianduan": ["前端", "前段"],
+        "houduan": ["后端", "后段"],
+        "gaojing": ["告警", "高精"],
+        "tice": ["提测", "体测"],
+        "zhuzhan": ["主站", "助战"],
+        "jiqi": ["机器", "及其", "极其"],
+        "shuli": ["梳理", "树立"]
     ]
 
     /// High-frequency single character preferences when composing multi-syllable sentences
@@ -1359,7 +1407,6 @@ public enum PinyinLexicon {
         let syllables: [String]
     }
 
-    static let corpusWeights: [String: UInt64] = loadCorpusWeights()
     static let weightedAbbreviationEntries: [String: [WeightedAbbreviationEntry]] = loadWeightedAbbreviationEntries()
     static let weightedAbbreviations: [String: [String]] = weightedAbbreviationEntries.mapValues { $0.map(\.word) }
 
@@ -1423,6 +1470,16 @@ public enum PinyinLexicon {
             }
         }
 
+        // Apply modern preferred-first rankings without dropping legacy homophones.
+        for (key, words) in builtinPreferredFirstPhrases {
+            var existing = loaded[key] ?? []
+            for w in words.reversed() {
+                existing.removeAll(where: { $0 == w })
+                existing.insert(w, at: 0)
+            }
+            loaded[key] = existing
+        }
+
         // Normalize lve/nve phrase keys to lue/nue as well, avoiding lver/nver ("女儿"/"驴儿") collisions.
         for (key, words) in loaded where (key.contains("lve") && !key.contains("lver")) || (key.contains("nve") && !key.contains("nver")) {
             let alias = key
@@ -1467,7 +1524,7 @@ public enum PinyinLexicon {
     }
 
     private static func loadWeightedAbbreviationEntries() -> [String: [WeightedAbbreviationEntry]] {
-        let weights = corpusWeights
+        let weights = loadCorpusWeights()
 
         let validSyllables = allSyllables.union(["lue", "nue", "lve", "nve"])
         func splitSyllables(_ rawKey: String, targetCount: Int) -> [String]? {
@@ -2224,6 +2281,8 @@ public final class PinyinEngine: Sendable {
             ("jintain", "jintian"),
             ("xainzai", "xianzai"),
             ("wneti", "wenti"),
+            ("wnag", "wang"),
+            ("wneg", "weng"),
             ("shemm", "shenm"),
             ("zhne", "zhen"),
             ("shne", "shen"),
@@ -2266,6 +2325,30 @@ public final class PinyinEngine: Sendable {
             push(stripped.replacingOccurrences(of: typo, with: fix))
         }
 
+        // 1b. Impossible digraph transpositions (no Mandarin pinyin syllable ends with 'h')
+        let vowels = Set("aeiouv")
+        if stripped.contains(where: { vowels.contains($0) }) {
+            for (typo, fix) in [("hz", "zh"), ("hs", "sh"), ("hc", "ch")] where stripped.contains(typo) {
+                push(stripped.replacingOccurrences(of: typo, with: fix))
+            }
+        }
+
+        // 1c. High-frequency dropped-letter typos
+        let exactOrContainedDrops: [(String, String)] = [
+            ("zhge", "zhege"),
+            ("zheg", "zhege"),
+            ("sheme", "shenme"),
+            ("zenm", "zenme"),
+            ("zhem", "zheme")
+        ]
+        for (typo, fix) in exactOrContainedDrops {
+            if stripped == typo {
+                push(fix)
+            } else if typo.count >= 4, stripped.contains(typo), !stripped.contains(fix) {
+                push(stripped.replacingOccurrences(of: typo, with: fix))
+            }
+        }
+
         // 2. Trailing redundant nasal after 'uo' (e.g. "gongzuong" -> "gongzuo")
         if stripped.hasSuffix("uong") {
             push(String(stripped.dropLast(2)))
@@ -2275,7 +2358,6 @@ public final class PinyinEngine: Sendable {
         let chars = Array(stripped)
         let nonCodaConsonants = Set("bpmfdtlkhjqxzcsyw")
         let allConsonants = Set("bpmfdtnlgkhjqxrzcsyw")
-        let vowels = Set("aeiouv")
         for i in 0..<(chars.count - 1) where chars[i] == chars[i + 1] {
             let hasFollowingVowel = (i + 2 < chars.count) && vowels.contains(chars[i + 2])
             let isNonCodaDouble = nonCodaConsonants.contains(chars[i]) && hasFollowingVowel
@@ -2299,27 +2381,31 @@ public final class PinyinEngine: Sendable {
         var seenWords = Set<String>()
         var candidates: [Candidate] = []
         
-        func addCandidate(word: String, comment: String? = nil, consumedLength: Int = 0) {
-            let reading = String(input.prefix(consumedLength > 0 ? consumedLength : fullInputCount))
+        func addCandidate(word: String, comment: String? = nil, pinyin: String? = nil, isVMode: Bool = false, consumedLength: Int = 0) {
+            let reading = pinyin ?? String(input.prefix(consumedLength > 0 ? consumedLength : fullInputCount))
             guard !word.isEmpty, !seenWords.contains(word), !userLexicon.isForgotten(word, for: reading) else { return }
             seenWords.insert(word)
             candidates.append(
                 Candidate(
                     text: word,
                     comment: comment,
+                    pinyin: pinyin,
+                    isVMode: isVMode,
                     consumedInputLength: consumedLength == 0 ? fullInputCount : consumedLength
                 )
             )
         }
 
-        func insertCandidate(word: String, comment: String? = nil, consumedLength: Int = 0, at index: Int) {
-            let reading = String(input.prefix(consumedLength > 0 ? consumedLength : fullInputCount))
+        func insertCandidate(word: String, comment: String? = nil, pinyin: String? = nil, isVMode: Bool = false, consumedLength: Int = 0, at index: Int) {
+            let reading = pinyin ?? String(input.prefix(consumedLength > 0 ? consumedLength : fullInputCount))
             guard !word.isEmpty, !seenWords.contains(word), !userLexicon.isForgotten(word, for: reading) else { return }
             seenWords.insert(word)
             candidates.insert(
                 Candidate(
                     text: word,
                     comment: comment,
+                    pinyin: pinyin,
+                    isVMode: isVMode,
                     consumedInputLength: consumedLength == 0 ? fullInputCount : consumedLength
                 ),
                 at: max(0, min(index, candidates.count))
@@ -2484,10 +2570,11 @@ public final class PinyinEngine: Sendable {
         // 4. Tokenize into syllables / prefixes and run sentence & phrase synthesis
         let tokens = segmentTokens(rawInput: input)
         let joined = tokens.map(\.text).joined()
+        let canonicalJoinedPinyin: String? = (!joined.isEmpty && joined != stripped) ? joined : nil
         if !joined.isEmpty, let phrases = PinyinLexicon.commonPhrases[joined], !phrases.isEmpty {
             matchedDirectLexicon = true
             for word in phrases {
-                addCandidate(word: word)
+                addCandidate(word: word, pinyin: canonicalJoinedPinyin)
             }
         }
 
@@ -2522,12 +2609,14 @@ public final class PinyinEngine: Sendable {
             for fixedKey in typoCorrectedKeys(for: stripped) {
                 var addedForKey: [String] = []
                 func emitTypo(_ word: String) {
-                    guard !word.isEmpty, !seenWords.contains(word), !userLexicon.isForgotten(word, for: input) else { return }
+                    guard !word.isEmpty, !seenWords.contains(word),
+                          !userLexicon.isForgotten(word, for: input),
+                          !userLexicon.isForgotten(word, for: fixedKey) else { return }
                     if insertAtFront {
-                        insertCandidate(word: word, at: insertionCursor)
+                        insertCandidate(word: word, pinyin: fixedKey, at: insertionCursor)
                         insertionCursor += 1
                     } else {
-                        addCandidate(word: word)
+                        addCandidate(word: word, pinyin: fixedKey)
                     }
                     addedForKey.append(word)
                 }
@@ -2590,7 +2679,7 @@ public final class PinyinEngine: Sendable {
             if !matchedTypoCorrection, tokens.count >= 2 {
                 composedSentenceResults = composeSentences(tokens: tokens)
                 for composed in composedSentenceResults {
-                    addCandidate(word: composed)
+                    addCandidate(word: composed, pinyin: canonicalJoinedPinyin)
                 }
             }
 
@@ -2913,10 +3002,54 @@ public final class PinyinEngine: Sendable {
 
         candidates = CandidateRanking.merge(text: candidates, input: input)
 
+        // Live Date / Time / Weekday inline candidates (WeChat-IME-style: riqi/rq, shijian/sj, xingqi/xq, jintian)
+        if !hasExplicitApostrophe {
+            let liveDT = VModeCalculator.shared.liveDateTimeCandidates(for: stripped)
+            if !liveDT.isEmpty {
+                var dtSlot = min(3, candidates.count)
+                for dtCandidate in liveDT {
+                    insertCandidate(
+                        word: dtCandidate.text,
+                        comment: dtCandidate.comment,
+                        isVMode: true,
+                        at: dtSlot
+                    )
+                    dtSlot += 1
+                }
+            }
+        }
+
         // Insert non-preferFirst canonical English match at #2 or #3 (or #1 if no Chinese candidates exist)
         if englishMixEnabled, !promotedEnglishPreferFirst, let topEnglish = exactEnglishMatches.first {
             let slot = min(1, candidates.count)
             insertCandidate(word: topEnglish.text, comment: "英", at: slot)
+        }
+
+        // English prefix smart completion (e.g. gith -> GitHub, dock -> Docker, swif -> Swift, pyth -> Python)
+        if englishMixEnabled, !hasExplicitApostrophe, !promotedEnglishPreferFirst, !hasMixedExactPhrase,
+           exactEnglishMatches.isEmpty, stripped.count >= 3, !isSingleSyllableInput, !matchedDirectDomainExact {
+            let exactScore = exactPhraseTop.map { lm.unigramScore(for: $0) } ?? -800.0
+            let isStrongChinese = exactScore > -500.0
+                || PinyinLexicon.builtinCorePhrases[stripped] != nil
+                || PinyinLexicon.builtinPreferredFirstPhrases[stripped] != nil
+                || PinyinLexicon.commonAbbreviations[stripped] != nil
+            if !isStrongChinese {
+                let prefixMatches = EnglishMixEngine.shared.prefixMatches(for: stripped, limit: 2)
+                    .filter { $0.weight >= 840 }
+                if !prefixMatches.isEmpty {
+                    let hasFullChinesePhrase = candidates.contains {
+                        ($0.consumedInputLength == 0 || $0.consumedInputLength == fullInputCount)
+                        && $0.text.count >= 2 && $0.comment != "英" && !$0.isEmoji && !$0.isVMode
+                    }
+                    var slot = hasFullChinesePhrase
+                        ? min(max(userAndContextCount + 1, 2), candidates.count)
+                        : min(userAndContextCount, candidates.count)
+                    for match in prefixMatches {
+                        insertCandidate(word: match.text, comment: "英", at: slot)
+                        slot += 1
+                    }
+                }
+            }
         }
 
         // Reapply explicit preferences after Emoji interleaving; stable order for all others.

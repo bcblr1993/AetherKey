@@ -12,9 +12,12 @@ enum EngineWarmup {
         let group = DispatchGroup()
         group.enter()
         state.withLock { $0 = group }
+        let shouldWarmWubi = AetherSettings.shared.pinyinScheme == .wubi86
         DispatchQueue.global(qos: .userInitiated).async {
             PinyinEngine.shared.preload()
-            _ = WubiEngine.shared.entryCount
+            if shouldWarmWubi {
+                _ = WubiEngine.shared.entryCount
+            }
             _ = QuickSnippetStore.shared
             _ = EmojiLexicon.primaryMatches(for: "nihao")
             state.withLock { $0 = nil }
@@ -67,6 +70,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        UserLexicon.shared.flushPendingWrites()
+        ClipboardHistoryStore.shared.flushPendingWrites()
     }
 
     /// Clears CarbonCore's in-memory `AppleIntlFileCacheModificationDatePasteboard` so sandboxed

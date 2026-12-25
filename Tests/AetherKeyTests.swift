@@ -14,6 +14,7 @@ final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
     var markedSelection: NSRange = NSRange(location: 0, length: 0)
     var lastReplacementRange: NSRange = NSRange(location: NSNotFound, length: NSNotFound)
     var contextText: String?
+    var mockSelectionLocation: Int?
     var canReadSurroundingText = true
     var attributesCaretRect: NSRect?
     var lastFirstRectRange: NSRange?
@@ -47,7 +48,7 @@ final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
     
     func selectedRange() -> NSRange {
         selectedRangeCallCount += 1
-        return NSRange(location: (contextText ?? "" as String).utf16.count, length: 0)
+        return NSRange(location: mockSelectionLocation ?? (contextText ?? "" as String).utf16.count, length: 0)
     }
     
     func markedRange() -> NSRange {
@@ -70,7 +71,12 @@ final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
         return 0
     }
     
+    var bundleIdentifierCallCount: Int = 0
+    var windowLevelCallCount: Int = 0
+    var attributesCallCount: Int = 0
+
     func attributes(forCharacterIndex index: Int, lineHeightRectangle lineRect: UnsafeMutablePointer<NSRect>?) -> [AnyHashable : Any]? {
+        attributesCallCount += 1
         lineRect?.pointee = attributesCaretRect ?? caretRect
         return [:]
     }
@@ -85,8 +91,14 @@ final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
     var mockBundleIdentifier: String? = "com.apple.Notes"
     var mockWindowLevel: CGWindowLevel = 0
     var mockUniqueID: String? = "mock-notes-client"
-    func bundleIdentifier() -> String? { return mockBundleIdentifier }
-    func windowLevel() -> CGWindowLevel { return mockWindowLevel }
+    func bundleIdentifier() -> String? {
+        bundleIdentifierCallCount += 1
+        return mockBundleIdentifier
+    }
+    func windowLevel() -> CGWindowLevel {
+        windowLevelCallCount += 1
+        return mockWindowLevel
+    }
     func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { return true }
     func uniqueClientIdentifierString() -> String? { return mockUniqueID }
     func string(from range: NSRange, actualRange: NSRangePointer?) -> String? { return nil }
@@ -103,6 +115,9 @@ final class MockTextInputClient: NSObject, IMKTextInput, @unchecked Sendable {
         callLog.removeAll()
         selectedRangeCallCount = 0
         attributedSubstringCallCount = 0
+        bundleIdentifierCallCount = 0
+        windowLevelCallCount = 0
+        attributesCallCount = 0
     }
 }
 
@@ -4552,5 +4567,223 @@ extension CompositionEditingTests {
         #expect(controller.inputText("ni", client: client))
         #expect(controller.didCommand(by: #selector(NSResponder.cancelOperation(_:)), client: client))
         #expect(client.markedText.isEmpty)
+    }
+
+    @Test("3.2.0: Per-client IMK XPC caching eliminates redundant bundleIdentifier/windowLevel/attributes calls")
+    @MainActor
+    func imkXPCCachingMinimizesRoundtrips() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+
+        let client = MockTextInputClient()
+        client.mockBundleIdentifier = "com.apple.Notes"
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        controller.activateServer(client)
+        #expect(client.bundleIdentifierCallCount == 1)
+
+        // Type 10 letters, navigate candidates, flip page, and invoke menu() multiple times
+        for ch in "jintiantian" {
+            _ = controller.handle(makeKeyEvent(char: String(ch), keyCode: 0), client: client)
+        }
+        let attrsBeforeNav = client.attributesCallCount
+        _ = controller.handle(makeKeyEvent(char: "", keyCode: 125), client: client) // Down
+        _ = controller.handle(makeKeyEvent(char: "=", keyCode: 24), client: client) // Page next
+        _ = controller.handle(makeKeyEvent(char: "-", keyCode: 27), client: client) // Page prev
+        _ = controller.menu()
+        _ = controller.menu()
+        _ = controller.menu()
+        _ = controller.handle(makeKeyEvent(char: " ", keyCode: 49), client: client) // Commit
+
+        #expect(client.bundleIdentifierCallCount == 1, "bundleIdentifier must stay cached across keystrokes and menu()")
+        #expect(client.windowLevelCallCount == 1, "windowLevel must be queried once per composition")
+        #expect(client.attributesCallCount == attrsBeforeNav, "selection/page navigation must reuse anchored caret rect")
+    }
+
+    @Test("3.2.0: UserLexicon maintains O(1) learnedEntryCount, debounced saves, and typo-garbage self-healing")
+    @MainActor
+    func userLexiconCachingDebounceAndSelfHealing() throws {
+        let url = v2TempURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        // Seed disk with historical typo-polluted entries
+        let pollutedJSON = """
+        {
+          "frequencyTable": {
+            "nihao": {"你好": 5},
+            "yemain": {"也买能": 20},
+            "ruanjain": {"阮籍爱你": 17},
+            "tupain": {"图拍你": 12},
+            "zhehzong": {"这好总": 29},
+            "zhge": {"中个": 36},
+            "ok": {"哦可": 26},
+            "bagnwo": {"帮我": 10}
+          },
+          "customPhrases": {},
+          "totalCommittedCharsCount": 100,
+          "pinnedWords": {},
+          "forgottenWords": {}
+        }
+        """
+        try Data(pollutedJSON.utf8).write(to: url)
+
+        let lexicon = UserLexicon(storageURL: url, saveDebounceInterval: 0.25)
+        #expect(lexicon.learnedEntryCount == 1, "Sanitizer should heal historical typo pollution on load")
+        #expect(lexicon.preferredWords(for: "nihao") == ["你好"])
+        #expect(lexicon.preferredWords(for: "yemain").isEmpty)
+        #expect(lexicon.preferredWords(for: "zhehzong").isEmpty)
+        #expect(lexicon.preferredWords(for: "bagnwo").isEmpty)
+
+        lexicon.recordCommit(pinyin: "weixin", word: "微信")
+        lexicon.recordCommit(pinyin: "weixin", word: "微信")
+        #expect(lexicon.learnedEntryCount == 2)
+        lexicon.recordCommit(pinyin: "yemain", word: "也买能")
+        lexicon.recordCommit(pinyin: "zhehzong", word: "这好总")
+        #expect(lexicon.learnedEntryCount == 2, "New typo-garbage entries must be rejected")
+
+        lexicon.flushPendingWrites()
+        let reloaded = UserLexicon(storageURL: url, saveDebounceInterval: 0.0)
+        #expect(reloaded.learnedEntryCount == 2)
+        #expect(reloaded.selectionCount("微信", for: "weixin") == 2)
+
+        reloaded.rollbackCommit(pinyin: "weixin", word: "微信")
+        reloaded.rollbackCommit(pinyin: "weixin", word: "微信")
+        #expect(reloaded.learnedEntryCount == 1)
+        reloaded.clearLearnedFrequencies()
+        #expect(reloaded.learnedEntryCount == 0)
+    }
+
+    @Test("3.2.0: WeChat-IME modern colloquial & engineering #1 ranking")
+    @MainActor
+    func modernColloquialAndTechTop1Ranking() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        let expectedTop1: [(String, String)] = [
+            ("doushi", "都是"), ("weixin", "微信"), ("youxi", "游戏"),
+            ("shide", "是的"), ("shiba", "是吧"), ("ganma", "干嘛"),
+            ("meishi", "没事"), ("shishi", "试试"), ("zale", "咋了"),
+            ("haixing", "还行"), ("woxian", "我先"), ("shoudao", "收到"),
+            ("shangwu", "上午"), ("tuichu", "退出"), ("shangxian", "上线"),
+            ("yichang", "异常"), ("yihui", "一会"), ("guanka", "关卡"),
+            ("benji", "本机"), ("yunwei", "运维"), ("qianduan", "前端"),
+            ("houduan", "后端"), ("gaojing", "告警"), ("tice", "提测"),
+            ("zhuzhan", "主站"), ("jiqi", "机器"), ("shuli", "梳理"),
+            ("meimaobing", "没毛病"), ("weiqianduan", "微前端"), ("ziyingyong", "子应用")
+        ]
+        for (input, expected) in expectedTop1 {
+            let top = v2Top(engine, input, 5)
+            #expect(top.first == expected, "\(input) expected #1 \(expected), got \(top)")
+        }
+    }
+
+    @Test("3.2.0: Smart typo correction repairs digraph/nasal/drop typos and attributes canonical pinyin")
+    @MainActor
+    func smartTypoCorrectionAndCanonicalLearning() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        let cases: [(typo: String, expectedWord: String, expectedCanonicalPinyin: String)] = [
+            ("zhehzong", "这种", "zhezhong"),
+            ("dianwnag", "电网", "dianwang"),
+            ("zhge", "这个", "zhege"),
+            ("zheg", "这个", "zhege"),
+            ("yemain", "页面", "yemian"),
+            ("tupain", "图片", "tupian"),
+            ("ruanjain", "软件", "ruanjian"),
+            ("bagnwo", "帮我", "bangwo"),
+            ("gongnegn", "功能", "gongneng"),
+            ("wanchegn", "完成", "wancheng")
+        ]
+        for item in cases {
+            let candidates = engine.query(rawInput: item.typo)
+            #expect(candidates.first?.text == item.expectedWord,
+                    "\(item.typo) expected #1 \(item.expectedWord), got \(candidates.prefix(5).map(\.text))")
+            #expect(candidates.first?.pinyin == item.expectedCanonicalPinyin,
+                    "\(item.typo) should carry canonical pinyin \(item.expectedCanonicalPinyin), got \(candidates.first?.pinyin ?? "nil")")
+        }
+    }
+
+    @Test("3.2.0: Live date/time/weekday candidates appear inline without displacing #1 words")
+    @MainActor
+    func liveDateTimeInlineCandidates() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        let riqi = engine.query(rawInput: "riqi")
+        #expect(riqi.first?.text == "日期")
+        #expect(riqi.prefix(6).contains { $0.isVMode && $0.comment == "日期" && $0.text.contains("-") })
+
+        let shijian = engine.query(rawInput: "shijian")
+        #expect(shijian.first?.text == "时间")
+        #expect(shijian.prefix(6).contains { $0.isVMode && $0.comment == "时间" && $0.text.contains(":") })
+
+        let xingqi = engine.query(rawInput: "xingqi")
+        #expect(xingqi.first?.text == "星期")
+        #expect(xingqi.prefix(6).contains { $0.isVMode && $0.comment == "星期" && $0.text.hasPrefix("星期") })
+
+        let jintian = engine.query(rawInput: "jintian")
+        #expect(jintian.first?.text == "今天")
+        #expect(jintian.prefix(6).contains { $0.isVMode && $0.comment == "今天" && $0.text.contains("年") })
+    }
+
+    @Test("3.2.0: English prefix completion suggests high-frequency tech words in Chinese mode")
+    @MainActor
+    func englishPrefixSmartCompletion() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        for (prefix, expected) in [("gith", "GitHub"), ("dock", "Docker"), ("swif", "Swift"),
+                                   ("pyth", "Python"), ("clau", "Claude"), ("types", "TypeScript")] {
+            let top = v2Top(engine, prefix, 5)
+            #expect(top.contains(expected), "\(prefix) should suggest \(expected), got \(top)")
+        }
+
+        settings.isEnglishMixEnabled = false
+        #expect(!v2Top(engine, "gith", 5).contains("GitHub"))
+    }
+
+    @Test("3.2.0: Auto-paired closing punctuation overtype skips duplicate closing mark")
+    @MainActor
+    func autoPairClosingPunctuationOvertype() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        settings.isAutoPairPunctuationEnabled = true
+        defer { settings.resetToDefaults() }
+
+        let client = MockTextInputClient()
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        var backtracks = 0
+        var advances = 0
+        controller.caretBacktrackHandler = { backtracks += 1; return true }
+        controller.caretAdvanceHandler = { advances += 1; return true }
+        controller.activateServer(client)
+
+        // Type '(' -> emits '（）' and backtracks cursor between brackets
+        #expect(controller.handle(makeKeyEvent(char: "(", keyCode: 25, modifiers: [.shift]), client: client))
+        #expect(client.insertedText == "（）")
+        #expect(backtracks == 1)
+
+        // Simulate cursor positioned right before '）'
+        client.contextText = "（）"
+        client.mockSelectionLocation = 1
+
+        // Type ')' -> should overtype (advance caret) without inserting a second '）'
+        #expect(controller.handle(makeKeyEvent(char: ")", keyCode: 29, modifiers: [.shift]), client: client))
+        #expect(client.insertedText == "（）")
+        #expect(advances == 1)
+
+        // Typing ')' a second time now inserts a normal '）' since active pair was consumed
+        #expect(controller.handle(makeKeyEvent(char: ")", keyCode: 29, modifiers: [.shift]), client: client))
+        #expect(client.insertedText == "（））")
+        #expect(advances == 1)
     }
 }

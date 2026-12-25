@@ -60,6 +60,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
     private var selectedIndexInPage: Int = 0
     private weak var activeClient: AnyObject? = nil
+    private weak var cachedClientRef: AnyObject? = nil
+    private var cachedClientBundleID: String? = nil
+    private var cachedClientUniqueID: String? = nil
+    private var cachedClientMetadataValid: Bool = false
+    private var cachedCompositionWindowLevel: CGWindowLevel? = nil
     private var menuTargetBundleIdentifier: String? = nil
 
     // Tracking context, Shift single-tap, Caps Lock & auto-paired punctuation
@@ -73,6 +78,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private var lastLearnedCommits: [(pinyin: String, word: String)] = []
     private var lastCommitWasSmartPunctuation: Bool = false
     private var lastAutoPairedCloseChar: Character? = nil
+    private var activeAutoPairCloseChar: Character? = nil
     private var compositionContext = ""
     private var committedContext = ""
     private var committedContextEnd: Int?
@@ -83,6 +89,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private let punctuation = SmartPunctuation()
 
     internal var caretBacktrackHandler: (() -> Bool)? = nil
+    internal var caretAdvanceHandler: (() -> Bool)? = nil
     internal var forwardDeleteHandler: (() -> Bool)? = nil
     internal var frontmostBundleIdentifierProvider: (() -> String?)? = nil
     internal var isSecureEventInputProvider: () -> Bool = { IsSecureEventInputEnabled() }
@@ -105,6 +112,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         super.activateServer(sender)
         let clientChanged = activeClient !== (sender as AnyObject?)
         self.activeClient = sender as AnyObject?
+        invalidateClientMetadataCache()
         onMainActor { Self.currentActive = self }
         if clientChanged && !buffer.isEmpty {
             clearState()
@@ -115,7 +123,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         shiftPressKeyCode = 0
         lastCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
         lastAutoPairedCloseChar = nil
-        if let overridden = Self.savedManualMode(for: sender) {
+        activeAutoPairCloseChar = nil
+        if let overridden = savedManualMode(for: sender) {
             inputMode = overridden
         } else {
             let bundleId = effectiveBundleIdentifier(from: sender)
@@ -140,6 +149,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         lastLearnedCommits.removeAll()
         lastCommitWasSmartPunctuation = false
         lastAutoPairedCloseChar = nil
+        activeAutoPairCloseChar = nil
+        cachedCompositionWindowLevel = nil
         punctuation.resetState()
         onMainActor { [weak self] in
             guard let self else { return }
@@ -189,7 +200,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             dictionaryTitle = "\(count) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)"
         }
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.1.1") · \(dictionaryTitle)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.0") · \(dictionaryTitle)",
             action: nil,
             keyEquivalent: ""
         )
@@ -385,11 +396,39 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         applyAppDefaultMode(.chinese)
     }
 
+    private func invalidateClientMetadataCache() {
+        cachedClientRef = nil
+        cachedClientBundleID = nil
+        cachedClientUniqueID = nil
+        cachedClientMetadataValid = false
+        cachedCompositionWindowLevel = nil
+    }
+
+    private func cachedMetadata(for client: Any?) -> (bundleID: String?, uniqueID: String?) {
+        guard let obj = client as AnyObject?, let textInput = client as? IMKTextInput else {
+            return (nil, nil)
+        }
+        if cachedClientMetadataValid, cachedClientRef === obj {
+            return (cachedClientBundleID, cachedClientUniqueID)
+        }
+        let bundle = textInput.bundleIdentifier()?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedBundle = (bundle?.isEmpty == false) ? bundle : nil
+        let unique: String?
+        if normalizedBundle == nil {
+            let rawUnique = textInput.uniqueClientIdentifierString()?.trimmingCharacters(in: .whitespacesAndNewlines)
+            unique = (rawUnique?.isEmpty == false) ? rawUnique : nil
+        } else {
+            unique = nil
+        }
+        cachedClientRef = obj
+        cachedClientBundleID = normalizedBundle
+        cachedClientUniqueID = unique
+        cachedClientMetadataValid = true
+        return (normalizedBundle, unique)
+    }
+
     private func currentClientBundleIdentifier(from client: Any?) -> String? {
-        guard let raw = (client as? IMKTextInput)?.bundleIdentifier()?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else { return nil }
-        return raw
+        cachedMetadata(for: client).bundleID
     }
 
     private func applyAppDefaultMode(_ mode: AppDefaultInputMode?) {
@@ -744,11 +783,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                     return true
                 case 123: // Option + Left -> previous syllable boundary
                     compositionCursor = previousSyllableBoundary()
-                    updateClientMarkedText(client: sender); renderPanel(client: sender)
+                    updateClientMarkedText(client: sender); renderPanel(client: sender, requeryCaret: false)
                     return true
                 case 124: // Option + Right -> next syllable boundary
                     compositionCursor = nextSyllableBoundary()
-                    updateClientMarkedText(client: sender); renderPanel(client: sender)
+                    updateClientMarkedText(client: sender); renderPanel(client: sender, requeryCaret: false)
                     return true
                 case 48: // Option + Tab -> toggle scroll / paging view mode
                     toggleViewMode(client: sender)
@@ -803,11 +842,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 return true
             case 115:
                 compositionCursor = 0
-                updateClientMarkedText(client: sender); renderPanel(client: sender)
+                updateClientMarkedText(client: sender); renderPanel(client: sender, requeryCaret: false)
                 return true
             case 119:
                 compositionCursor = buffer.count
-                updateClientMarkedText(client: sender); renderPanel(client: sender)
+                updateClientMarkedText(client: sender); renderPanel(client: sender, requeryCaret: false)
                 return true
             // Escape
             case 53:
@@ -843,11 +882,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 return true
             case 123:
                 compositionCursor = max(0, compositionCursor - 1)
-                updateClientMarkedText(client: sender); renderPanel(client: sender)
+                updateClientMarkedText(client: sender); renderPanel(client: sender, requeryCaret: false)
                 return true
             case 124:
                 compositionCursor = min(buffer.count, compositionCursor + 1)
-                updateClientMarkedText(client: sender); renderPanel(client: sender)
+                updateClientMarkedText(client: sender); renderPanel(client: sender, requeryCaret: false)
                 return true
 
             // Page Previous: '-' (27), PgUp (116), or ',' (43) when enabled
@@ -920,6 +959,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 }
                 if let closeChar = lastAutoPairedCloseChar {
                     lastAutoPairedCloseChar = nil
+                    activeAutoPairCloseChar = nil
                     if shouldTriggerPairedForwardDelete(closeChar: closeChar, client: sender) {
                         _ = (forwardDeleteHandler ?? defaultForwardDelete)()
                     }
@@ -1420,6 +1460,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         lastLearnedCommits.removeAll()
         lastCommitWasSmartPunctuation = false
         lastAutoPairedCloseChar = nil
+        activeAutoPairCloseChar = nil
         lastCommittedChar = nil
         committedContext = ""
         committedContextEnd = nil
@@ -1525,9 +1566,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     private func effectiveBundleIdentifier(from client: Any?) -> String? {
-        if let raw = (resolveClient(client) as? IMKTextInput)?.bundleIdentifier()?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !raw.isEmpty {
+        if let raw = cachedMetadata(for: resolveClient(client)).bundleID {
             return raw
         }
         if let provided = frontmostBundleIdentifierProvider?()?
@@ -1709,8 +1748,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         }
 
         inputMode = targetMode
-        Self.saveManualMode(targetMode, for: targetClient)
+        saveManualMode(targetMode, for: targetClient)
         lastAutoPairedCloseChar = nil
+        activeAutoPairCloseChar = nil
 
         if showHUD {
             let anchor = queryHostCaretRect(client: targetClient)
@@ -1784,8 +1824,33 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     // activateServer. Read the application's latest explicit choice at entry.
     // Preserve an in-progress composition (including calculator mode).
     private func synchronizeManualMode(client: Any?) {
-        guard buffer.isEmpty, let mode = Self.savedManualMode(for: client) else { return }
+        guard buffer.isEmpty, let mode = savedManualMode(for: client) else { return }
         inputMode = mode
+    }
+
+    private func resolvedClientKey(for client: Any?) -> String? {
+        let meta = cachedMetadata(for: client)
+        if let bundle = meta.bundleID {
+            return "app:\(bundle)"
+        }
+        if let unique = meta.uniqueID {
+            return "client:\(unique)"
+        }
+        return nil
+    }
+
+    private func savedManualMode(for client: Any?) -> InputMode? {
+        guard let id = resolvedClientKey(for: client) else { return nil }
+        Self.manualModeLock.lock()
+        defer { Self.manualModeLock.unlock() }
+        return Self.manualModeOverrides[id]
+    }
+
+    private func saveManualMode(_ mode: InputMode, for client: Any?) {
+        guard let id = resolvedClientKey(for: client) else { return }
+        Self.manualModeLock.lock()
+        Self.manualModeOverrides[id] = mode
+        Self.manualModeLock.unlock()
     }
 
     private static func clientIdentifier(for client: Any?) -> String? {
@@ -1800,20 +1865,6 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return "client:\(unique)"
         }
         return nil
-    }
-
-    private static func savedManualMode(for client: Any?) -> InputMode? {
-        guard let id = clientIdentifier(for: client) else { return nil }
-        manualModeLock.lock()
-        defer { manualModeLock.unlock() }
-        return manualModeOverrides[id]
-    }
-
-    private static func saveManualMode(_ mode: InputMode, for client: Any?) {
-        guard let id = clientIdentifier(for: client) else { return }
-        manualModeLock.lock()
-        manualModeOverrides[id] = mode
-        manualModeLock.unlock()
     }
 
     private static func clearManualMode(for client: Any?, bundleIdentifier: String? = nil) {
@@ -1925,8 +1976,43 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         postSyntheticKey(123)
     }
 
+    private func defaultCaretAdvance() -> Bool {
+        postSyntheticKey(124)
+    }
+
     private func defaultForwardDelete() -> Bool {
         postSyntheticKey(117)
+    }
+
+    private static func closingCharForASCII(_ char: Character) -> Character? {
+        switch char {
+        case ")": return "）"
+        case "]": return "】"
+        case "}": return "」"
+        case ">": return "》"
+        case "\"": return "”"
+        case "'": return "’"
+        default: return nil
+        }
+    }
+
+    private func shouldOvertypeAutoPairedClose(for char: Character, client: Any?, canUseSynthetic: Bool) -> Character? {
+        guard canUseSynthetic,
+              let expectedClose = activeAutoPairCloseChar,
+              Self.closingCharForASCII(char) == expectedClose else {
+            return nil
+        }
+        if let textInput = resolveClient(client) as? IMKTextInput,
+           !avoidsSurroundingTextQueries(client: textInput) {
+            let selection = textInput.selectedRange()
+            if Self.isValidSelectionRange(selection),
+               let nextText = textInput.attributedSubstring(from: NSRange(location: selection.location, length: 1))?.string,
+               let nextChar = nextText.first,
+               nextChar != expectedClose {
+                return nil
+            }
+        }
+        return expectedClose
     }
 
     private func shouldTriggerPairedForwardDelete(closeChar: Character, client: Any?) -> Bool {
@@ -1962,6 +2048,27 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         let canAutoPair = AetherSettings.shared.isAutoPairPunctuationEnabled
             && profile.allowsSyntheticAutoPairEvents
             && (caretBacktrackHandler != nil || CGPreflightPostEventAccess())
+
+        // WeChat-IME-style closing bracket/quote overtype: if we previously auto-paired `（）`/`“”`/etc.
+        // and the user types the matching closing key right before the auto-inserted closing char,
+        // skip over it instead of emitting a duplicate closing mark.
+        if let overtyped = shouldOvertypeAutoPairedClose(
+            for: char,
+            client: targetClient,
+            canUseSynthetic: AetherSettings.shared.isAutoPairPunctuationEnabled
+                && profile.allowsSyntheticAutoPairEvents
+                && (caretAdvanceHandler != nil || CGPreflightPostEventAccess())
+        ) {
+            activeAutoPairCloseChar = nil
+            lastCommitWasSmartPunctuation = false
+            if (caretAdvanceHandler ?? defaultCaretAdvance)() {
+                lastCommittedChar = overtyped
+                committedContext = String((committedContext + String(overtyped)).suffix(24))
+                committedContextEnd = nil
+                return
+            }
+        }
+
         let output = punctuation.convertWithContext(
             char: char,
             precedingText: ctx,
@@ -1973,6 +2080,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             let backtracked = (caretBacktrackHandler ?? defaultCaretBacktrack)()
             if backtracked {
                 lastAutoPairedCloseChar = output.autoPairedCloseChar
+                activeAutoPairCloseChar = output.autoPairedCloseChar
                 if let opening = output.text.first {
                     lastCommittedChar = opening
                 }
@@ -1983,6 +2091,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 lastCommitWasSmartPunctuation = false
             } else {
                 lastAutoPairedCloseChar = nil
+                activeAutoPairCloseChar = nil
                 lastCommitWasSmartPunctuation = false
             }
         } else {
@@ -2223,7 +2332,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         } else {
             selectedIndexInPage = newIdx
         }
-        renderPanel(client: client)
+        renderPanel(client: client, requeryCaret: false)
     }
 
     public func toggleViewMode(client: Any? = nil) {
@@ -2231,7 +2340,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         AetherSettings.shared.defaultViewMode = candidateViewMode
         currentPage = 1
         selectedIndexInPage = 0
-        renderPanel(client: client ?? activeClient)
+        renderPanel(client: client ?? activeClient, requeryCaret: false)
     }
 
     private func flipPage(delta: Int, client: Any?) {
@@ -2239,7 +2348,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         if newPage >= 1 && newPage <= totalPages {
             currentPage = newPage
             selectedIndexInPage = 0
-            renderPanel(client: client ?? activeClient)
+            renderPanel(client: client ?? activeClient, requeryCaret: false)
         }
     }
 
@@ -2446,6 +2555,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private func clearState() {
         compositionGeneration += 1
         lastCompositionCaretRect = nil
+        cachedCompositionWindowLevel = nil
         compositionPrecedingChar = nil
         compositionContext = ""
         buffer = ""
@@ -2641,13 +2751,13 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     }
 
     // MARK: - Caret Positioning & Panel Rendering
-    private func renderPanel(client: Any?) {
+    private func renderPanel(client: Any?, requeryCaret: Bool = true) {
         guard !buffer.isEmpty else {
             clearState()
             return
         }
 
-        let liveCaret = queryHostCaretRect(client: client)
+        let liveCaret = (requeryCaret || lastCompositionCaretRect == nil) ? queryHostCaretRect(client: client) : nil
         if CandidateGeometryDiagnostics.enabled, let textInput = resolveClient(client) as? IMKTextInput {
             let marked = textInput.markedRange()
             let selected = textInput.selectedRange()
@@ -2712,7 +2822,15 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         let curPage = currentPage
         let curTotal = totalPages
         let resolvedTarget = resolveClient(client)
-        let clientWindowLevel = (resolvedTarget as? IMKTextInput)?.windowLevel()
+        let clientWindowLevel: CGWindowLevel?
+        if let cachedLevel = cachedCompositionWindowLevel {
+            clientWindowLevel = cachedLevel
+        } else if let queriedLevel = (resolvedTarget as? IMKTextInput)?.windowLevel() {
+            cachedCompositionWindowLevel = queriedLevel
+            clientWindowLevel = queriedLevel
+        } else {
+            clientWindowLevel = nil
+        }
         let elevatedOverlay = compatibilityProfile(for: resolvedTarget).usesElevatedOverlayWindowLevel
 
         onMainActor { [weak self] in

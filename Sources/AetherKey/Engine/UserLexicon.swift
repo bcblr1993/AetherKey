@@ -13,7 +13,19 @@ public final class UserLexicon: @unchecked Sendable {
     private var totalCommittedCharsCount: Int = 0
     private var pinnedWords: [String: [String]] = [:]
     private var forgottenWords: [String: [String]] = [:]
-    private let saveQueue = DispatchQueue(label: "com.aethernative.AetherKey.lexicon-save")
+    private var cachedLearnedEntryCount: Int = 0
+    private var hasPendingSave: Bool = false
+    private var pendingSaveWorkItem: DispatchWorkItem?
+    private let saveDebounceInterval: TimeInterval
+    private let saveQueue = DispatchQueue(label: "com.aethernative.AetherKey.lexicon-save", qos: .utility)
+
+    private static var isRunningUnderXCTest: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil
+            || env["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
     
     private static let defaultStorageURL: URL = {
         let env = ProcessInfo.processInfo.environment
@@ -73,8 +85,9 @@ public final class UserLexicon: @unchecked Sendable {
         }
     }
     
-    init(storageURL: URL? = nil) {
+    init(storageURL: URL? = nil, saveDebounceInterval: TimeInterval? = nil) {
         self.storageURL = storageURL ?? Self.defaultStorageURL
+        self.saveDebounceInterval = saveDebounceInterval ?? (Self.isRunningUnderXCTest ? 0.0 : 1.5)
         loadFromDisk()
     }
     
@@ -90,6 +103,9 @@ public final class UserLexicon: @unchecked Sendable {
         totalCommittedCharsCount += word.count
         if learn, !(forgottenWords[key] ?? []).contains(word) {
             var wordMap = frequencyTable[key] ?? [:]
+            if wordMap[word] == nil {
+                cachedLearnedEntryCount += 1
+            }
             wordMap[word, default: 0] += 1
             frequencyTable[key] = wordMap
         }
@@ -109,6 +125,7 @@ public final class UserLexicon: @unchecked Sendable {
         if var wordMap = frequencyTable[key], let current = wordMap[word] {
             if current <= 1 {
                 wordMap.removeValue(forKey: word)
+                cachedLearnedEntryCount = max(0, cachedLearnedEntryCount - 1)
             } else {
                 wordMap[word] = current - 1
             }
@@ -138,10 +155,21 @@ public final class UserLexicon: @unchecked Sendable {
         let knownGarbagePairs: Set<String> = [
             "houmina:后米娜", "shijain:时间爱你", "baozhneg:保证呢个",
             "xinag:西那个", "xinag:西拿过", "shemme:社么么",
-            "xingnegn:新哽鞥", "rangnni:然哽你", "woshnme:我是能么", "gongzuong:工作哽"
+            "xingnegn:新哽鞥", "rangnni:然哽你", "woshnme:我是能么", "gongzuong:工作哽",
+            "yemain:也买能", "ruanjain:阮籍爱你", "tupain:图拍你",
+            "zhehzong:这好总", "zhge:中个", "zheg:这锅", "ok:哦可"
         ]
         if knownGarbagePairs.contains("\(key):\(word)") {
             return false
+        }
+        // Reject impossible digraph transposition keys (hz/hs/hc/agn/egn/ign/ogn/wnag) that should have been typo-corrected.
+        if key.count >= 4 {
+            let impossibleTypoFragments = ["hz", "hs", "hc", "agn", "egn", "ign", "ogn", "wnag"]
+            let vowels: Set<Character> = ["a", "e", "i", "o", "u", "v"]
+            if key.contains(where: { vowels.contains($0) }),
+               impossibleTypoFragments.contains(where: { key.contains($0) }) {
+                return false
+            }
         }
         if key.count >= 6 {
             let vowels: Set<Character> = ["a", "e", "i", "o", "u", "v"]
@@ -170,6 +198,9 @@ public final class UserLexicon: @unchecked Sendable {
         customPhrases[key] = list
         
         var wordMap = frequencyTable[key] ?? [:]
+        if wordMap[trimmedPhrase] == nil {
+            cachedLearnedEntryCount += 1
+        }
         wordMap[trimmedPhrase] = max(wordMap[trimmedPhrase, default: 0], 100)
         frequencyTable[key] = wordMap
         
@@ -185,7 +216,9 @@ public final class UserLexicon: @unchecked Sendable {
         if customPhrases[key]?.isEmpty == true {
             customPhrases.removeValue(forKey: key)
         }
-        frequencyTable[key]?.removeValue(forKey: phrase)
+        if frequencyTable[key]?.removeValue(forKey: phrase) != nil {
+            cachedLearnedEntryCount = max(0, cachedLearnedEntryCount - 1)
+        }
         persistLocked()
         lock.unlock()
     }
@@ -265,7 +298,11 @@ public final class UserLexicon: @unchecked Sendable {
     public var learnedEntryCount: Int {
         lock.lock()
         defer { lock.unlock() }
-        return frequencyTable.values.reduce(0) { $0 + $1.count }
+        return cachedLearnedEntryCount
+    }
+
+    private func recomputeLearnedEntryCountLocked() {
+        cachedLearnedEntryCount = frequencyTable.values.reduce(0) { $0 + $1.count }
     }
 
     public var customPhraseCount: Int {
@@ -289,6 +326,7 @@ public final class UserLexicon: @unchecked Sendable {
     public func clearLearnedFrequencies() {
         lock.lock()
         frequencyTable.removeAll()
+        cachedLearnedEntryCount = 0
         persistLocked()
         lock.unlock()
     }
@@ -596,6 +634,7 @@ public final class UserLexicon: @unchecked Sendable {
             }
         }
 
+        recomputeLearnedEntryCountLocked()
         persistLocked()
         return ImportSummary(
             mode: mode,
@@ -651,7 +690,9 @@ public final class UserLexicon: @unchecked Sendable {
         let key = normalized(pinyin)
         guard !key.isEmpty, !word.isEmpty else { return }
         lock.lock()
-        frequencyTable[key]?.removeValue(forKey: word)
+        if frequencyTable[key]?.removeValue(forKey: word) != nil {
+            cachedLearnedEntryCount = max(0, cachedLearnedEntryCount - 1)
+        }
         if frequencyTable[key]?.isEmpty == true {
             frequencyTable.removeValue(forKey: key)
         }
@@ -689,16 +730,70 @@ public final class UserLexicon: @unchecked Sendable {
         return frequencyTable[normalized(pinyin)]?[word] ?? 0
     }
 
-    /// Enqueue while holding the mutation lock; older snapshots cannot overwrite newer ones.
+    /// Schedule coalesced persistence while holding `lock`.
+    /// When debouncing is enabled (production runtime), avoids deep-copying and encoding the entire
+    /// frequency table on every single commit while guaranteeing latest state is written.
     private func persistLocked() {
-        saveToDiskAsync(PersistedData(
+        hasPendingSave = true
+        if saveDebounceInterval <= 0 {
+            hasPendingSave = false
+            let snapshot = PersistedData(
+                frequencyTable: frequencyTable, customPhrases: customPhrases,
+                totalCommittedCharsCount: totalCommittedCharsCount,
+                pinnedWords: pinnedWords, forgottenWords: forgottenWords
+            )
+            saveToDiskAsync(snapshot)
+            return
+        }
+        pendingSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.writeDirtySnapshotIfNeeded()
+        }
+        pendingSaveWorkItem = work
+        saveQueue.asyncAfter(deadline: .now() + saveDebounceInterval, execute: work)
+    }
+
+    private func writeDirtySnapshotIfNeeded() {
+        lock.lock()
+        guard hasPendingSave else {
+            lock.unlock()
+            return
+        }
+        hasPendingSave = false
+        pendingSaveWorkItem = nil
+        let snapshot = PersistedData(
             frequencyTable: frequencyTable, customPhrases: customPhrases,
             totalCommittedCharsCount: totalCommittedCharsCount,
             pinnedWords: pinnedWords, forgottenWords: forgottenWords
-        ))
+        )
+        lock.unlock()
+        Self.writeSnapshot(snapshot, to: storageURL)
     }
 
-    func flushPendingWrites() { saveQueue.sync {} }
+    public func flushPendingWrites() {
+        lock.lock()
+        pendingSaveWorkItem?.cancel()
+        pendingSaveWorkItem = nil
+        let snapshot: PersistedData?
+        if hasPendingSave {
+            hasPendingSave = false
+            snapshot = PersistedData(
+                frequencyTable: frequencyTable, customPhrases: customPhrases,
+                totalCommittedCharsCount: totalCommittedCharsCount,
+                pinnedWords: pinnedWords, forgottenWords: forgottenWords
+            )
+        } else {
+            snapshot = nil
+        }
+        lock.unlock()
+
+        let url = storageURL
+        saveQueue.sync {
+            if let snapshot {
+                Self.writeSnapshot(snapshot, to: url)
+            }
+        }
+    }
 
     private func loadFromDisk() {
         guard FileManager.default.fileExists(atPath: storageURL.path),
@@ -713,15 +808,20 @@ public final class UserLexicon: @unchecked Sendable {
         self.totalCommittedCharsCount = sanitized.totalCommittedCharsCount
         self.pinnedWords = sanitized.pinnedWords ?? [:]
         self.forgottenWords = sanitized.forgottenWords ?? [:]
+        recomputeLearnedEntryCountLocked()
         lock.unlock()
     }
     
     private func saveToDiskAsync(_ snapshot: PersistedData) {
         let url = storageURL
         saveQueue.async {
-            if let encoded = try? JSONEncoder().encode(snapshot) {
-                try? encoded.write(to: url, options: .atomic)
-            }
+            Self.writeSnapshot(snapshot, to: url)
+        }
+    }
+
+    private static func writeSnapshot(_ snapshot: PersistedData, to url: URL) {
+        if let encoded = try? JSONEncoder().encode(snapshot) {
+            try? encoded.write(to: url, options: .atomic)
         }
     }
 }

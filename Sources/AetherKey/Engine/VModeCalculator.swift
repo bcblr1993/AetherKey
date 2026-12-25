@@ -35,6 +35,51 @@ public final class VModeCalculator: Sendable {
         return buffer.dropFirst().allSatisfy { $0.isASCII && $0.isLetter }
     }
 
+    /// Inline real-time date/time/weekday candidates surfaced directly for everyday pinyin queries
+    /// (`riqi`/`rq`, `shijian`/`sj`, `xingqi`/`xq`, `jintian`) without requiring the `v` prefix.
+    public func liveDateTimeCandidates(for stripped: String, now: Date = Date()) -> [Candidate] {
+        switch stripped {
+        case "riqi", "rq":
+            let dfZh = DateFormatter()
+            dfZh.locale = Locale(identifier: "zh_CN")
+            dfZh.dateFormat = "yyyy年M月d日"
+            let dfISO = DateFormatter()
+            dfISO.locale = Locale(identifier: "en_US_POSIX")
+            dfISO.dateFormat = "yyyy-MM-dd"
+            return [
+                Candidate(text: dfZh.string(from: now), comment: "日期", isVMode: true),
+                Candidate(text: dfISO.string(from: now), comment: "日期", isVMode: true)
+            ]
+        case "jintian":
+            let dfZh = DateFormatter()
+            dfZh.locale = Locale(identifier: "zh_CN")
+            dfZh.dateFormat = "yyyy年M月d日"
+            return [
+                Candidate(text: dfZh.string(from: now), comment: "今天", isVMode: true)
+            ]
+        case "shijian", "sj":
+            let tfShort = DateFormatter()
+            tfShort.locale = Locale(identifier: "en_US_POSIX")
+            tfShort.dateFormat = "HH:mm"
+            let tfFull = DateFormatter()
+            tfFull.locale = Locale(identifier: "en_US_POSIX")
+            tfFull.dateFormat = "HH:mm:ss"
+            return [
+                Candidate(text: tfShort.string(from: now), comment: "时间", isVMode: true),
+                Candidate(text: tfFull.string(from: now), comment: "时间", isVMode: true)
+            ]
+        case "xingqi", "xq":
+            let wf = DateFormatter()
+            wf.locale = Locale(identifier: "zh_CN")
+            wf.dateFormat = "EEEE"
+            return [
+                Candidate(text: wf.string(from: now), comment: "星期", isVMode: true)
+            ]
+        default:
+            return []
+        }
+    }
+
     public func candidates(for input: String) -> [Candidate] {
         guard input.hasPrefix("v"), input.count > 1 else { return [] }
 
