@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import os
 
 /// Configurable fuzzy pinyin equivalence rules.
 public struct FuzzyPinyinRules: OptionSet, Codable, Sendable, Equatable {
@@ -155,6 +156,7 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
     }()
     
     private let defaults: UserDefaults
+    private let customAppModesLock = OSAllocatedUnfairLock<[String: AppDefaultInputMode]>(initialState: [:])
     
     private enum Keys {
         static let fourArrowSelection = "aetherkey.settings.fourArrowSelection"
@@ -271,6 +273,7 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
 
     @Published public var customAppDefaultModes: [String: AppDefaultInputMode] {
         didSet {
+            customAppModesLock.withLock { $0 = customAppDefaultModes }
             let rawMap = customAppDefaultModes.mapValues(\.rawValue)
             defaults.set(rawMap, forKey: Keys.customAppDefaultModes)
         }
@@ -467,12 +470,14 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         self.isClassicalChineseLexiconEnabled = defaults.bool(forKey: Keys.classicalChineseLexicon)
         self.isPoetryLexiconEnabled = defaults.bool(forKey: Keys.poetryLexicon)
         self.isLiteraryPriorityEnabled = defaults.bool(forKey: Keys.literaryPriority)
+        let initialCustomModes = self.customAppDefaultModes
+        self.customAppModesLock.withLock { $0 = initialCustomModes }
     }
 
     public func appDefaultMode(for bundleIdentifier: String) -> AppDefaultInputMode? {
         let key = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return nil }
-        return customAppDefaultModes[key]
+        return customAppModesLock.withLock { $0[key] }
     }
 
     public func setAppDefaultMode(_ mode: AppDefaultInputMode?, for bundleIdentifier: String) {

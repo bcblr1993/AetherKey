@@ -176,3 +176,9 @@ xcodebuild -project AetherKey.xcodeproj -scheme AetherSetup -configuration Relea
 - **智能拼写纠错增强、规范拼音归因与脏词自愈**：新增声母倒置（`hz→zh` / `hs→sh` / `hc→ch`）、韵母倒置（`wnag→wang`、`ain/ina→ian`、`agn/egn/ign/ogn`）与常见漏键（`zhge`/`zheg`→这个、`sheme`→什么、`zenm`→怎么）自动纠错；纠错候选绑定规范拼音归因学习，不再用错拼键污染用户词库，启动时自动净化历史误拼脏词。
 - **实时日期 / 时间 / 星期直出候选**：无需 `v` 前缀，直接输入 `riqi`/`rq`、`shijian`/`sj`、`xingqi`/`xq`、`jintian` 即可在候选第一页直出当前日期、时间与星期（不抢占普通词第 1 位，且不污染词频统计）。
 - **英文前缀智能联想补全与成对符号右括跳过**：中英混输开启时输入 `gith`/`dock`/`swif`/`pyth`/`clau`/`types` 等 3+ 字母英文前缀自动推荐高权重英文补全；自动补全 `（）`/`【】`/`「」`/`《》`/`“”`/`‘’` 后再输入对应右括号/右引号时智能右移跳过，避免重复打出闭合符号。全量 **156 项**测试及冷启动子进程防死锁门禁全部通过。
+
+### 3.3.0 远控深度加固、全并发零竞态修复与纯离线个人 Bigram 自学习
+
+- **跨机远控场景深度加固（ToDesk / Jump Desktop / Screen Sharing / VNC）**：新增系统休眠唤醒、锁屏切回与虚拟显示器热切换监听，自动重置候选窗屏幕锚点、修饰键状态机与客户端元数据缓存；修复瞬态 `nil` 客户端标识被永久缓存的问题；放宽远控网络抖动下的 Shift 切换容差（500ms），并新增隐私安全的 `SecureEventInput` 诊断日志与企业微信 / ToDesk / Jump Desktop 宿主画像。
+- **P1 并发安全与热路径性能全面修复**：彻底消除 `ClipboardHistoryStore`、`QuickSnippetStore` 与 `LexiconSyncManager` 在后台线程/持锁状态下更新 SwiftUI `@Published` 的线程违规；为 `AetherSettings.customAppDefaultModes` 补齐 `OSAllocatedUnfairLock` 并发读写保护；`EmojiLexicon` 改为单次加载并预计算拼音索引，消除按键热路径中的 ICU `.toLatin` 转换；`VModeCalculator` 改为复用缓存格式化器，零重复 ICU 分配。
+- **纯离线个人 Bigram 语境自学习**：`UserLexicon` 新增有界个人上下文 Bigram 学习（`userBigrams`，100% 本机离线、随备份/同步无缝迁移、退格即时回滚），同步赋能整句 Lattice 解码与前文续写排序，真正实现“纯离线越用越懂你”。全量 **160 项**测试（含 36 项离线 Top-1 准确率回归基准集）与冷启动子进程防死锁门禁全部通过。

@@ -2207,16 +2207,30 @@ public final class PinyinEngine: Sendable {
 
                 guard !edges.isEmpty else { continue }
                 edges.sort { $0.score > $1.score }
-                let topEdges = edges.prefix(6)
+                var topEdges = Array(edges.prefix(6))
+                if edges.count > 6 {
+                    var personalizedTargets = Set<String>()
+                    for path in beams[uNode] where !path.lastWord.isEmpty {
+                        for follower in userLexicon.preferredFollowers(after: path.lastWord) {
+                            personalizedTargets.insert(follower)
+                        }
+                    }
+                    if !personalizedTargets.isEmpty {
+                        for edge in edges.dropFirst(6) where personalizedTargets.contains(edge.word) {
+                            topEdges.append(edge)
+                        }
+                    }
+                }
 
                 for path in beams[uNode] {
                     for edge in topEdges {
-                        let bonus = lm.bigramBonus(prev: path.lastWord, next: edge.word)
+                        let staticBonus = lm.bigramBonus(prev: path.lastWord, next: edge.word)
+                        let personalBonus = userLexicon.bigramBonus(prev: path.lastWord, next: edge.word)
                         beams[vNode].append(Path(
                             text: path.text + edge.word,
                             lastWord: edge.word,
-                            score: path.score + edge.score + bonus,
-                            nonUserScore: path.nonUserScore + edge.nonUserScore + bonus,
+                            score: path.score + edge.score + staticBonus + personalBonus,
+                            nonUserScore: path.nonUserScore + edge.nonUserScore + staticBonus,
                             hasPhrase: path.hasPhrase || edge.isPhrase,
                             allGrammarChars: path.allGrammarChars && edge.isGrammarChar
                         ))
@@ -2419,6 +2433,26 @@ public final class PinyinEngine: Sendable {
         let literaryPriority = AetherSettings.shared.isLiteraryPriorityEnabled
         
         // Context comes from the text immediately before this composition only.
+        // First promote personally learned bigram followers whose reading matches `stripped`.
+        let ctxSuffix = PinyinContext.suffix(precedingText)
+        if !ctxSuffix.isEmpty {
+            let validForReading: Set<String> = {
+                var set = Set(PinyinLexicon.commonPhrases[stripped] ?? [])
+                if let chars = PinyinLexicon.syllablesChars[stripped] {
+                    set.formUnion(chars)
+                }
+                set.formUnion(userLexicon.preferredWords(for: stripped))
+                return set
+            }()
+            if !validForReading.isEmpty {
+                for len in stride(from: ctxSuffix.count, through: 1, by: -1) {
+                    let prevWord = String(ctxSuffix.suffix(len))
+                    for follower in userLexicon.preferredFollowers(after: prevWord) where validForReading.contains(follower) {
+                        addCandidate(word: follower)
+                    }
+                }
+            }
+        }
         for word in PinyinContext.continuations(
             input: input,
             precedingText: precedingText,

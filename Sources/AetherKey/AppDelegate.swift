@@ -46,6 +46,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         LoginItemController.shared.start()
         UpdateController.shared.start()
         setupClipboardMonitoring()
+        setupSystemSessionAndDisplayObservers()
         if AetherSettings.shared.isAutoSyncEnabled {
             DispatchQueue.global(qos: .utility).async {
                 _ = try? LexiconSyncManager.shared.syncNow()
@@ -75,6 +76,29 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         UserLexicon.shared.flushPendingWrites()
         ClipboardHistoryStore.shared.flushPendingWrites()
+    }
+
+    private func setupSystemSessionAndDisplayObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let wsNames: [NSNotification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification
+        ]
+        for name in wsNames {
+            wsCenter.publisher(for: name)
+                .receive(on: DispatchQueue.main)
+                .sink { _ in
+                    AetherInputController.handleSystemSessionOrDisplayChange()
+                }
+                .store(in: &cancellables)
+        }
+        NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { _ in
+                AetherInputController.handleSystemSessionOrDisplayChange()
+            }
+            .store(in: &cancellables)
     }
 
     /// Clears CarbonCore's in-memory `AppleIntlFileCacheModificationDatePasteboard` so sandboxed

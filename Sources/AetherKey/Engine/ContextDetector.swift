@@ -101,7 +101,9 @@ public final class ContextDetector: Sendable {
         "com.microsoft.rdc.osx.beta",
         "com.vmware.fusion",
         "com.utmapp.UTM",
-        "com.carriez.flutter_hbb"
+        "com.carriez.flutter_hbb",
+        "com.p5sys.jump.mac.viewer",
+        "com.todesk.mac"
     ]
 
     private let remoteDesktopBundlePrefixes: [String] = [
@@ -132,6 +134,7 @@ public final class ContextDetector: Sendable {
     /// Electron, IM, and web-canvas collaboration hosts (suppress synthetic auto-pair events)
     private let electronAndIMBundleIDs: Set<String> = [
         "com.tencent.xinWeChat",
+        "com.tencent.WeWorkMac",
         "com.tencent.qq",
         "com.electron.lark",
         "com.bytedance.lark",

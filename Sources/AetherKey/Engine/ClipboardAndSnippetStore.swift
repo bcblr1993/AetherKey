@@ -69,8 +69,23 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
 
     private let lock = NSLock()
     private let storageURL: URL
+    private var storageItems: [QuickSnippet] = []
 
-    @Published public private(set) var items: [QuickSnippet] = []
+    public var items: [QuickSnippet] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storageItems
+    }
+
+    private func notifyItemsChanged() {
+        if Thread.isMainThread {
+            objectWillChange.send()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.objectWillChange.send()
+            }
+        }
+    }
 
     public init(storageURL: URL? = nil) {
         self.storageURL = storageURL ?? Self.defaultStorageURL
@@ -99,18 +114,20 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
         guard !content.isEmpty else { return snippet }
 
         lock.lock()
-        var next = items
+        var next = storageItems
         next.append(snippet)
         next = Self.sorted(next)
-        items = next
+        storageItems = next
         persistLocked(next)
         lock.unlock()
+        notifyItemsChanged()
         return snippet
     }
 
     public func update(_ snippet: QuickSnippet) {
         lock.lock()
-        var next = items
+        var next = storageItems
+        var changed = false
         if let idx = next.firstIndex(where: { $0.id == snippet.id }) {
             var updated = snippet
             updated.title = snippet.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -118,38 +135,44 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
             updated.updatedAt = Date()
             next[idx] = updated
             next = Self.sorted(next)
-            items = next
+            storageItems = next
             persistLocked(next)
+            changed = true
         }
         lock.unlock()
+        if changed { notifyItemsChanged() }
     }
 
     public func remove(id: UUID) {
         lock.lock()
-        var next = items
+        var next = storageItems
         next.removeAll { $0.id == id }
-        items = next
+        storageItems = next
         persistLocked(next)
         lock.unlock()
+        notifyItemsChanged()
     }
 
     public func togglePin(id: UUID) {
         lock.lock()
-        var next = items
+        var next = storageItems
+        var changed = false
         if let idx = next.firstIndex(where: { $0.id == id }) {
             next[idx].isPinned.toggle()
             next[idx].updatedAt = Date()
             next = Self.sorted(next)
-            items = next
+            storageItems = next
             persistLocked(next)
+            changed = true
         }
         lock.unlock()
+        if changed { notifyItemsChanged() }
     }
 
     public func search(_ query: String) -> [QuickSnippet] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         lock.lock()
-        let snapshot = items
+        let snapshot = storageItems
         lock.unlock()
         guard !trimmed.isEmpty else { return snapshot }
         return snapshot.filter {
@@ -163,14 +186,14 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
         let normalized = Self.normalizeShortcut(code)
         guard !normalized.isEmpty else { return [] }
         lock.lock()
-        let snapshot = items
+        let snapshot = storageItems
         lock.unlock()
         return snapshot.filter { !$0.shortcutCode.isEmpty && $0.shortcutCode.lowercased() == normalized }
     }
 
     public func exportSnippetsData() throws -> Data {
         lock.lock()
-        let snapshot = items
+        let snapshot = storageItems
         lock.unlock()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -181,7 +204,7 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
     public func mergeSnippets(_ incoming: [QuickSnippet]) -> Int {
         guard !incoming.isEmpty else { return 0 }
         lock.lock()
-        var next = items
+        var next = storageItems
         var mergedCount = 0
 
         for rawItem in incoming where !rawItem.content.isEmpty {
@@ -219,9 +242,10 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
         }
 
         next = Self.sorted(next)
-        items = next
+        storageItems = next
         persistLocked(next)
         lock.unlock()
+        notifyItemsChanged()
         return mergedCount
     }
 
@@ -248,8 +272,9 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
         }
         let sorted = Self.sorted(decoded)
         lock.lock()
-        items = sorted
+        storageItems = sorted
         lock.unlock()
+        notifyItemsChanged()
     }
 
     private func persistLocked(_ snapshot: [QuickSnippet]) {
@@ -297,8 +322,23 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     private let persistAsynchronously: Bool
     private var monitorTimer: DispatchSourceTimer?
     private var lastChangeCounts: [String: Int] = [:]
+    private var storageItems: [ClipboardItem] = []
 
-    @Published public private(set) var items: [ClipboardItem] = []
+    public var items: [ClipboardItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storageItems
+    }
+
+    private func notifyItemsChanged() {
+        if Thread.isMainThread {
+            objectWillChange.send()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.objectWillChange.send()
+            }
+        }
+    }
 
     public init(storageURL: URL? = nil, maxItems: Int = 50) {
         self.storageURL = storageURL ?? Self.defaultStorageURL
@@ -392,7 +432,7 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
         }
 
         lock.lock()
-        var next = items
+        var next = storageItems
         var preservedPin = false
         var preservedID = UUID()
         if let existingIdx = next.firstIndex(where: { $0.text == text }) {
@@ -405,51 +445,58 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
             at: 0
         )
         next = Self.sortedAndTrimmed(next, maxItems: maxItems)
-        items = next
+        storageItems = next
         persistLocked(next)
         lock.unlock()
+        notifyItemsChanged()
     }
 
     public func togglePin(id: UUID) {
         lock.lock()
-        var next = items
+        var next = storageItems
+        var changed = false
         if let idx = next.firstIndex(where: { $0.id == id }) {
             next[idx].isPinned.toggle()
             next = Self.sortedAndTrimmed(next, maxItems: maxItems)
-            items = next
+            storageItems = next
             persistLocked(next)
+            changed = true
         }
         lock.unlock()
+        if changed { notifyItemsChanged() }
     }
 
     public func remove(id: UUID) {
         lock.lock()
-        var next = items
+        var next = storageItems
         next.removeAll { $0.id == id }
-        items = next
+        storageItems = next
         persistLocked(next)
         lock.unlock()
+        notifyItemsChanged()
     }
 
     public func clearUnpinned() {
         lock.lock()
-        let next = items.filter(\.isPinned)
-        items = next
+        let next = storageItems.filter(\.isPinned)
+        storageItems = next
         persistLocked(next)
         lock.unlock()
+        notifyItemsChanged()
     }
 
     public func clearAll() {
         lock.lock()
-        items = []
+        storageItems = []
         persistLocked([])
         lock.unlock()
+        notifyItemsChanged()
     }
 
     public func search(_ query: String) -> [ClipboardItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         lock.lock()
-        let snapshot = items
+        let snapshot = storageItems
         lock.unlock()
         guard !trimmed.isEmpty else { return snapshot }
         return snapshot.filter { $0.text.localizedCaseInsensitiveContains(trimmed) }
@@ -484,8 +531,9 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
         }
         let sorted = Self.sortedAndTrimmed(decoded, maxItems: maxItems)
         lock.lock()
-        items = sorted
+        storageItems = sorted
         lock.unlock()
+        notifyItemsChanged()
     }
 
     private func persistLocked(_ snapshot: [ClipboardItem]) {

@@ -42,9 +42,20 @@ public final class LexiconSyncManager: ObservableObject, @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private var _lastSyncAt: Date?
+    private var _lastSyncMessage: String = ""
 
-    @Published public private(set) var lastSyncAt: Date?
-    @Published public private(set) var lastSyncMessage: String = ""
+    public var lastSyncAt: Date? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastSyncAt
+    }
+
+    public var lastSyncMessage: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastSyncMessage
+    }
 
     public init() {}
 
@@ -58,6 +69,20 @@ public final class LexiconSyncManager: ObservableObject, @unchecked Sendable {
             return nil
         }
         return cloudDocs.appendingPathComponent("AetherKey", isDirectory: true)
+    }
+
+    private func publishSyncStatus(at date: Date?, message: String) {
+        lock.lock()
+        if let date { _lastSyncAt = date }
+        _lastSyncMessage = message
+        lock.unlock()
+        if Thread.isMainThread {
+            objectWillChange.send()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.objectWillChange.send()
+            }
+        }
     }
 
     /// Performs a two-way merge between local stores and `user_lexicon.json` / `snippets.json` in the target folder.
@@ -113,16 +138,11 @@ public final class LexiconSyncManager: ObservableObject, @unchecked Sendable {
             )
 
             let summaryMessage = "同步完成：合并短语 \(mergedCustomPhrases) 条，学习词 \(mergedLearnedWords) 条，常用语 \(mergedSnippets) 条。"
-            lock.lock()
-            lastSyncAt = now
-            lastSyncMessage = summaryMessage
-            lock.unlock()
+            publishSyncStatus(at: now, message: summaryMessage)
 
             return result
         } catch {
-            lock.lock()
-            lastSyncMessage = error.localizedDescription
-            lock.unlock()
+            publishSyncStatus(at: nil, message: error.localizedDescription)
             throw error
         }
     }

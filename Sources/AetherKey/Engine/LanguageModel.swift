@@ -159,7 +159,7 @@ public final class LanguageModel: @unchecked Sendable {
         "直接": -252, "看一下": -280, "你帮我": -285, "我这个": -288, "你直接": -295,
         "您看下": -302, "没毛病": -305, "不加班": -312, "先给我": -304, "我今天": -292,
         "微前端": -325, "子应用": -328, "输入法": -275, "发布": -272, "版本": -268,
-        "代码": -264, "日志": -288, "优化": -274
+        "代码": -264, "日志": -288, "优化": -274, "部署": -290
     ]
 
     /// Curated high-priority spoken bigram bonuses used when `lm.json` has not been merged or lacks a pair.

@@ -1,9 +1,37 @@
 import Foundation
+import os
 
 /// V-Mode calculation engine and macro expansion for AetherKey.
 /// Supports safe recursive-descent mathematical evaluation, date/time/symbol macros, Chinese numerals, and RMB currency capitalization.
 public final class VModeCalculator: Sendable {
     public static let shared = VModeCalculator()
+
+    /// Thread-safe cached ICU formatters so keystroke queries avoid repeated `DateFormatter` allocations.
+    private final class FormatterCache: @unchecked Sendable {
+        let dateTimeISO = make("yyyy-MM-dd HH:mm:ss", locale: "en_US_POSIX")
+        let dateTimeZh = make("yyyy年MM月dd日 HH:mm", locale: "zh_CN")
+        let dateZhPadded = make("yyyy年MM月dd日", locale: "zh_CN")
+        let dateZhCompact = make("yyyy年M月d日", locale: "zh_CN")
+        let dateISO = make("yyyy-MM-dd", locale: "en_US_POSIX")
+        let timeFull = make("HH:mm:ss", locale: "en_US_POSIX")
+        let timeShort = make("HH:mm", locale: "en_US_POSIX")
+        let weekdayZh = make("EEEE", locale: "zh_CN")
+        let weekdayEn = make("EEEE", locale: "en_US")
+        let iso8601: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.timeZone = .current
+            return f
+        }()
+
+        private static func make(_ format: String, locale: String) -> DateFormatter {
+            let df = DateFormatter()
+            df.locale = Locale(identifier: locale)
+            df.dateFormat = format
+            return df
+        }
+    }
+
+    private let formatters = OSAllocatedUnfairLock(initialState: FormatterCache())
 
     private static let arrowSymbols: [(text: String, comment: String)] = [
         ("→", "右箭头"), ("←", "左箭头"), ("↑", "上箭头"), ("↓", "下箭头"),
@@ -40,40 +68,26 @@ public final class VModeCalculator: Sendable {
     public func liveDateTimeCandidates(for stripped: String, now: Date = Date()) -> [Candidate] {
         switch stripped {
         case "riqi", "rq":
-            let dfZh = DateFormatter()
-            dfZh.locale = Locale(identifier: "zh_CN")
-            dfZh.dateFormat = "yyyy年M月d日"
-            let dfISO = DateFormatter()
-            dfISO.locale = Locale(identifier: "en_US_POSIX")
-            dfISO.dateFormat = "yyyy-MM-dd"
+            let (zh, iso) = formatters.withLock { ($0.dateZhCompact.string(from: now), $0.dateISO.string(from: now)) }
             return [
-                Candidate(text: dfZh.string(from: now), comment: "日期", isVMode: true),
-                Candidate(text: dfISO.string(from: now), comment: "日期", isVMode: true)
+                Candidate(text: zh, comment: "日期", isVMode: true),
+                Candidate(text: iso, comment: "日期", isVMode: true)
             ]
         case "jintian":
-            let dfZh = DateFormatter()
-            dfZh.locale = Locale(identifier: "zh_CN")
-            dfZh.dateFormat = "yyyy年M月d日"
+            let zh = formatters.withLock { $0.dateZhCompact.string(from: now) }
             return [
-                Candidate(text: dfZh.string(from: now), comment: "今天", isVMode: true)
+                Candidate(text: zh, comment: "今天", isVMode: true)
             ]
         case "shijian", "sj":
-            let tfShort = DateFormatter()
-            tfShort.locale = Locale(identifier: "en_US_POSIX")
-            tfShort.dateFormat = "HH:mm"
-            let tfFull = DateFormatter()
-            tfFull.locale = Locale(identifier: "en_US_POSIX")
-            tfFull.dateFormat = "HH:mm:ss"
+            let (short, full) = formatters.withLock { ($0.timeShort.string(from: now), $0.timeFull.string(from: now)) }
             return [
-                Candidate(text: tfShort.string(from: now), comment: "时间", isVMode: true),
-                Candidate(text: tfFull.string(from: now), comment: "时间", isVMode: true)
+                Candidate(text: short, comment: "时间", isVMode: true),
+                Candidate(text: full, comment: "时间", isVMode: true)
             ]
         case "xingqi", "xq":
-            let wf = DateFormatter()
-            wf.locale = Locale(identifier: "zh_CN")
-            wf.dateFormat = "EEEE"
+            let weekday = formatters.withLock { $0.weekdayZh.string(from: now) }
             return [
-                Candidate(text: wf.string(from: now), comment: "星期", isVMode: true)
+                Candidate(text: weekday, comment: "星期", isVMode: true)
             ]
         default:
             return []
@@ -90,24 +104,18 @@ public final class VModeCalculator: Sendable {
         // 1. Date / Time / Utility / Symbol macros
         let lower = expression.lowercased()
         if lower == "now" || lower == "dt" || lower == "datetime" {
-            let dt1 = DateFormatter()
-            dt1.locale = Locale(identifier: "en_US_POSIX")
-            dt1.dateFormat = "yyyy-MM-dd HH:mm:ss"
-            let dt2 = DateFormatter()
-            dt2.locale = Locale(identifier: "en_US_POSIX")
-            dt2.dateFormat = "yyyy年MM月dd日 HH:mm"
-            let iso = ISO8601DateFormatter()
-            iso.timeZone = .current
-            results.append(Candidate(text: dt1.string(from: now), comment: "日期时间", isVMode: true))
-            results.append(Candidate(text: dt2.string(from: now), comment: "日期时间 (中文)", isVMode: true))
-            results.append(Candidate(text: iso.string(from: now), comment: "ISO 8601", isVMode: true))
+            let (s1, s2, s3) = formatters.withLock {
+                ($0.dateTimeISO.string(from: now), $0.dateTimeZh.string(from: now), $0.iso8601.string(from: now))
+            }
+            results.append(Candidate(text: s1, comment: "日期时间", isVMode: true))
+            results.append(Candidate(text: s2, comment: "日期时间 (中文)", isVMode: true))
+            results.append(Candidate(text: s3, comment: "ISO 8601", isVMode: true))
         } else if lower == "d" || lower == "rq" || lower.starts(with: "date") {
-            let df1 = DateFormatter()
-            df1.dateFormat = "yyyy年MM月dd日"
-            let df2 = DateFormatter()
-            df2.dateFormat = "yyyy-MM-dd"
-            results.append(Candidate(text: df1.string(from: now), comment: "日期 (全称)", isVMode: true))
-            results.append(Candidate(text: df2.string(from: now), comment: "日期 (ISO)", isVMode: true))
+            let (s1, s2) = formatters.withLock {
+                ($0.dateZhPadded.string(from: now), $0.dateISO.string(from: now))
+            }
+            results.append(Candidate(text: s1, comment: "日期 (全称)", isVMode: true))
+            results.append(Candidate(text: s2, comment: "日期 (ISO)", isVMode: true))
         }
 
         if lower == "ts" || lower == "timestamp" {
@@ -117,23 +125,19 @@ public final class VModeCalculator: Sendable {
             results.append(Candidate(text: String(seconds), comment: "Unix 时间戳 (秒)", isVMode: true))
             results.append(Candidate(text: String(millis), comment: "Unix 时间戳 (毫秒)", isVMode: true))
         } else if lower.starts(with: "time") || lower == "sj" || lower == "t" {
-            let tf1 = DateFormatter()
-            tf1.dateFormat = "HH:mm:ss"
-            let tf2 = DateFormatter()
-            tf2.dateFormat = "HH:mm"
-            results.append(Candidate(text: tf1.string(from: now), comment: "时间 (精准)", isVMode: true))
-            results.append(Candidate(text: tf2.string(from: now), comment: "时间 (标准)", isVMode: true))
+            let (s1, s2) = formatters.withLock {
+                ($0.timeFull.string(from: now), $0.timeShort.string(from: now))
+            }
+            results.append(Candidate(text: s1, comment: "时间 (精准)", isVMode: true))
+            results.append(Candidate(text: s2, comment: "时间 (标准)", isVMode: true))
         }
 
         if lower.starts(with: "week") || lower == "xq" {
-            let wf = DateFormatter()
-            wf.locale = Locale(identifier: "zh_CN")
-            wf.dateFormat = "EEEE"
-            let wfEn = DateFormatter()
-            wfEn.locale = Locale(identifier: "en_US")
-            wfEn.dateFormat = "EEEE"
-            results.append(Candidate(text: wf.string(from: now), comment: "星期 (中文)", isVMode: true))
-            results.append(Candidate(text: wfEn.string(from: now), comment: "Weekday", isVMode: true))
+            let (zh, en) = formatters.withLock {
+                ($0.weekdayZh.string(from: now), $0.weekdayEn.string(from: now))
+            }
+            results.append(Candidate(text: zh, comment: "星期 (中文)", isVMode: true))
+            results.append(Candidate(text: en, comment: "Weekday", isVMode: true))
         }
 
         if lower == "uuid" {

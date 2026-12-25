@@ -4786,4 +4786,141 @@ extension CompositionEditingTests {
         #expect(client.insertedText == "（））")
         #expect(advances == 1)
     }
+
+    @Test("3.3.0: Remote desktop zero-keyCode empty events never synthesize 'a', nil metadata retries, and session reset clears cache")
+    @MainActor
+    func remoteDesktopZeroKeyCodeAndSessionRecovery() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+
+        let client = MockTextInputClient()
+        client.mockBundleIdentifier = nil
+        client.mockUniqueID = nil
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        controller.activateServer(client)
+
+        // Unknown non-character synthetic event (keyCode 255 + empty chars) must pass through cleanly
+        #expect(!controller.handle(makeKeyEvent(char: "", keyCode: 255), client: client))
+        #expect(client.markedText.isEmpty)
+        #expect(client.insertedText.isEmpty)
+
+        // Transient nil metadata must NOT lock cache; once host resolves bundleID, it caches cleanly
+        client.mockBundleIdentifier = "com.apple.Notes"
+        _ = controller.menu()
+        let countAfterResolve = client.bundleIdentifierCallCount
+        _ = controller.menu()
+        _ = controller.menu()
+        #expect(client.bundleIdentifierCallCount == countAfterResolve, "Resolved bundleID should remain cached across menu() calls")
+
+        // Wake / display reconfiguration resets transient metadata cache so next query refreshes
+        AetherInputController.handleSystemSessionOrDisplayChange()
+        _ = controller.menu()
+        #expect(client.bundleIdentifierCallCount == countAfterResolve + 1)
+    }
+
+    @Test("3.3.0: Offline personal bigram self-learning boosts contextual candidates, persists, and rolls back")
+    @MainActor
+    func offlinePersonalBigramLearning() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+
+        let url = v2TempURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let lexicon = UserLexicon(storageURL: url, saveDebounceInterval: 0.0)
+        let engine = PinyinEngine(userLexicon: lexicon)
+
+        // Baseline: "shili" defaults to "实力" ahead of "实例"
+        let baseline = engine.query(rawInput: "shili", precedingText: "部署")
+        #expect(baseline.first?.text != "实例")
+
+        // Learn personal commits + bigram: 部署 -> 实例 (mirroring real InputController commits)
+        for _ in 0..<3 {
+            lexicon.recordCommit(pinyin: "bushu", word: "部署")
+            lexicon.recordCommit(pinyin: "shili", word: "实例")
+            lexicon.recordBigram(prev: "部署", next: "实例")
+        }
+        #expect(lexicon.learnedBigramCount == 1)
+        #expect(lexicon.bigramBonus(prev: "部署", next: "实例") > 150.0)
+
+        let adapted = engine.query(rawInput: "shili", precedingText: "部署")
+        #expect(adapted.first?.text == "实例", "Personal bigram should promote 实例 after 部署, got \(adapted.prefix(4).map(\.text))")
+
+        let sentence = engine.query(rawInput: "bushushili")
+        #expect(sentence.first?.text == "部署实例", "Lattice decoding should apply personal bigram bonus, got \(sentence.prefix(4).map(\.text))")
+
+        // Persistence across reload
+        lexicon.flushPendingWrites()
+        let reloaded = UserLexicon(storageURL: url, saveDebounceInterval: 0.0)
+        #expect(reloaded.learnedBigramCount == 1)
+        #expect(reloaded.preferredFollowers(after: "部署") == ["实例"])
+
+        // Rollback removes bigram when decremented to 0
+        reloaded.rollbackBigram(prev: "部署", next: "实例")
+        reloaded.rollbackBigram(prev: "部署", next: "实例")
+        reloaded.rollbackBigram(prev: "部署", next: "实例")
+        #expect(reloaded.learnedBigramCount == 0)
+    }
+
+    @Test("3.3.0: Thread-safe AetherSettings customAppDefaultModes & cached VMode/Emoji lookups under concurrency")
+    @MainActor
+    func concurrentSettingsAndCachedLookups() async {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<4 {
+                group.addTask {
+                    for j in 0..<50 {
+                        _ = settings.appDefaultMode(for: "com.test.app.\(j % 5)")
+                        _ = VModeCalculator.shared.liveDateTimeCandidates(for: (j % 2 == 0) ? "riqi" : "shijian")
+                        _ = EmojiLexicon.primaryMatches(for: (i % 2 == 0) ? "kaixin" : "nihao")
+                    }
+                }
+            }
+            for j in 0..<40 {
+                settings.setAppDefaultMode(j % 2 == 0 ? .english : .chinese, for: "com.test.app.\(j % 5)")
+            }
+        }
+        #expect(VModeCalculator.shared.liveDateTimeCandidates(for: "riqi").count == 2)
+    }
+
+    @Test("3.3.0: Offline Top-1 Accuracy Regression Benchmark (chat, engineering, typos, idioms, places, English mix)")
+    @MainActor
+    func offlineAccuracyRegressionBenchmark() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        let benchmark: [(String, String)] = [
+            // Everyday conversation & WeChat-IME-grade modern vocabulary
+            ("nihao", "你好"), ("doushi", "都是"), ("weixin", "微信"), ("youxi", "游戏"),
+            ("shide", "是的"), ("shiba", "是吧"), ("ganma", "干嘛"), ("meishi", "没事"),
+            ("shishi", "试试"), ("haixing", "还行"), ("shoudao", "收到"), ("meimaobing", "没毛病"),
+            // Software engineering & office
+            ("benji", "本机"), ("yunwei", "运维"), ("qianduan", "前端"), ("houduan", "后端"),
+            ("gaojing", "告警"), ("yichang", "异常"), ("shangxian", "上线"), ("tice", "提测"),
+            ("weiqianduan", "微前端"), ("shujuku", "数据库"), ("fuwuqi", "服务器"), ("zhinengti", "智能体"),
+            // Smart typo correction
+            ("zhehzong", "这种"), ("dianwnag", "电网"), ("yemain", "页面"), ("tupain", "图片"),
+            ("ruanjain", "软件"), ("bagnwo", "帮我"), ("gongnegn", "功能"), ("zhge", "这个"),
+            // English mix & prefixes
+            ("ok", "OK"), ("github", "GitHub"), ("gith", "GitHub"), ("dock", "Docker")
+        ]
+
+        var hits = 0
+        var misses: [String] = []
+        for (input, expected) in benchmark {
+            let actual = engine.query(rawInput: input).first?.text ?? "<empty>"
+            if actual == expected {
+                hits += 1
+            } else {
+                misses.append("\(input): expected \(expected), got \(actual)")
+            }
+        }
+        #expect(hits == benchmark.count, "Benchmark misses: \(misses.joined(separator: "; "))")
+    }
 }

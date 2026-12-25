@@ -76,9 +76,12 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private var lastCommittedChar: Character? = nil
     private var compositionPrecedingChar: Character? = nil
     private var lastLearnedCommits: [(pinyin: String, word: String)] = []
+    private var lastCommittedWordForBigram: String? = nil
+    private var lastLearnedBigram: (prev: String, next: String)? = nil
     private var lastCommitWasSmartPunctuation: Bool = false
     private var lastAutoPairedCloseChar: Character? = nil
     private var activeAutoPairCloseChar: Character? = nil
+    private var lastSecureInputLogTime: TimeInterval = 0
     private var compositionContext = ""
     private var committedContext = ""
     private var committedContextEnd: Int?
@@ -96,6 +99,22 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
     private static let manualModeLock = NSLock()
     nonisolated(unsafe) private static var manualModeOverrides: [String: InputMode] = [:]
+
+    /// Resets transient display anchors, modifier latch state, and cached client metadata
+    /// after sleep/wake, remote unlock, Fast User Switching, or virtual monitor changes.
+    @MainActor
+    public static func handleSystemSessionOrDisplayChange() {
+        CandidatePanelHolder.resetAnchorIfCreated()
+        guard let active = currentActive else { return }
+        active.invalidateClientMetadataCache()
+        active.lastCompositionCaretRect = nil
+        active.shiftPressTime = 0
+        active.shiftSoleModifier = false
+        active.shiftDisqualifiedUntilAllReleased = false
+        active.shiftPressKeyCode = 0
+        active.lastCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
+        lifecycleLog.debug("systemSessionOrDisplayChange reset transient state")
+    }
 
     // MARK: - IMK Lifecycle
     public override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
@@ -124,6 +143,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         lastCapsLockOn = NSEvent.modifierFlags.contains(.capsLock)
         lastAutoPairedCloseChar = nil
         activeAutoPairCloseChar = nil
+        lastCommittedWordForBigram = nil
+        lastLearnedBigram = nil
         if let overridden = savedManualMode(for: sender) {
             inputMode = overridden
         } else {
@@ -147,6 +168,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         lastCommittedChar = nil
         compositionPrecedingChar = nil
         lastLearnedCommits.removeAll()
+        lastCommittedWordForBigram = nil
+        lastLearnedBigram = nil
         lastCommitWasSmartPunctuation = false
         lastAutoPairedCloseChar = nil
         activeAutoPairCloseChar = nil
@@ -200,7 +223,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             dictionaryTitle = "\(count) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)"
         }
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.2.0") · \(dictionaryTitle)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.3.0") · \(dictionaryTitle)",
             action: nil,
             keyEquivalent: ""
         )
@@ -423,7 +446,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         cachedClientRef = obj
         cachedClientBundleID = normalizedBundle
         cachedClientUniqueID = unique
-        cachedClientMetadataValid = true
+        // Only lock the cache when at least one identifier was resolved; remote/waking hosts
+        // can briefly return nil before their IMK client session finishes initializing.
+        cachedClientMetadataValid = (normalizedBundle != nil || unique != nil)
         return (normalizedBundle, unique)
     }
 
@@ -674,6 +699,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
         // Never intercept or learn while Secure Event Input (password fields, auth prompts) is active.
         if isSecureEventInputProvider() {
+            let now = CACurrentMediaTime()
+            if now - lastSecureInputLogTime >= 5.0 {
+                lastSecureInputLogTime = now
+                Self.lifecycleLog.notice("secureEventInput active; passing key event through")
+            }
             if !buffer.isEmpty {
                 resetComposition(client: sender)
             }
@@ -953,6 +983,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                     UserLexicon.shared.rollbackCommit(pinyin: entry.pinyin, word: entry.word)
                 }
                 lastLearnedCommits.removeAll()
+                if let bg = lastLearnedBigram {
+                    UserLexicon.shared.rollbackBigram(prev: bg.prev, next: bg.next)
+                    lastLearnedBigram = nil
+                }
+                lastCommittedWordForBigram = nil
                 if lastCommitWasSmartPunctuation {
                     punctuation.rollbackLastQuoteIfNeeded()
                     lastCommitWasSmartPunctuation = false
@@ -1458,6 +1493,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
     private func clearPassThroughTracking() {
         lastLearnedCommits.removeAll()
+        lastCommittedWordForBigram = nil
+        lastLearnedBigram = nil
         lastCommitWasSmartPunctuation = false
         lastAutoPairedCloseChar = nil
         activeAutoPairCloseChar = nil
@@ -1469,6 +1506,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private func recordPassThroughText(_ text: String) {
         guard let last = text.last else { return }
         lastLearnedCommits.removeAll()
+        lastCommittedWordForBigram = nil
+        lastLearnedBigram = nil
         lastCommitWasSmartPunctuation = false
         lastAutoPairedCloseChar = nil
         lastCommittedChar = last
@@ -1710,7 +1749,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             }
             if shiftSoleModifier && !shiftDisqualifiedUntilAllReleased && !clickedDuringShift
                 && isAllowedShiftKeyCode(shiftPressKeyCode)
-                && duration >= 0 && duration < 0.35 {
+                && duration >= 0 && duration < 0.50 {
                 toggleInputMode(client: client, showHUD: true)
             }
             shiftSoleModifier = false
@@ -2035,6 +2074,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private func commitSmartPunctuation(_ char: Character, client: Any?) {
         let targetClient = resolveClient(client)
         lastLearnedCommits.removeAll()
+        lastCommittedWordForBigram = nil
+        lastLearnedBigram = nil
         lastAutoPairedCloseChar = nil
 
         guard AetherSettings.shared.usesChinesePunctuation else {
@@ -2430,6 +2471,13 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             let consumedPinyin = candidateReading(candidate)
             UserLexicon.shared.recordCommit(pinyin: consumedPinyin, word: canonicalWord)
             lastLearnedCommits = [(pinyin: consumedPinyin, word: canonicalWord)]
+            if let prevWord = lastCommittedWordForBigram {
+                UserLexicon.shared.recordBigram(prev: prevWord, next: canonicalWord)
+                lastLearnedBigram = (prev: prevWord, next: canonicalWord)
+            } else {
+                lastLearnedBigram = nil
+            }
+            lastCommittedWordForBigram = canonicalWord
             lastCommitWasSmartPunctuation = false
             lastAutoPairedCloseChar = nil
 
@@ -2460,13 +2508,24 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             && candidate.comment != "英" && !candidate.isEmoji && candidate.comment != "常用语" {
             UserLexicon.shared.recordCommit(pinyin: fullPinyin, word: canonicalWord)
             lastLearnedCommits.append((pinyin: fullPinyin, word: canonicalWord))
+            if let prevWord = lastCommittedWordForBigram {
+                UserLexicon.shared.recordBigram(prev: prevWord, next: canonicalWord)
+                lastLearnedBigram = (prev: prevWord, next: canonicalWord)
+            } else {
+                lastLearnedBigram = nil
+            }
+            lastCommittedWordForBigram = canonicalWord
             if !partialComposedText.isEmpty && !originalFullBuffer.isEmpty {
                 // Also learn the complete multi-part phrase the user assembled!
                 let assembledReading = DoublePinyin.reading(originalFullBuffer, scheme: compositionScheme)
                 let assembledWord = partialComposedText + canonicalWord
                 UserLexicon.shared.recordCommit(pinyin: assembledReading, word: assembledWord)
                 lastLearnedCommits.append((pinyin: assembledReading, word: assembledWord))
+                lastCommittedWordForBigram = assembledWord
             }
+        } else {
+            lastCommittedWordForBigram = nil
+            lastLearnedBigram = nil
         }
 
         let formattedText = AetherSettings.shared.isPanguSpacingEnabled
