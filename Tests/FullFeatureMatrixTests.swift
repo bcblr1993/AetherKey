@@ -67,77 +67,23 @@ struct FullFeatureMatrixTests {
         #expect(VModeCalculator.isReadyForDigitSelection("vdate", digit: "1"))
     }
 
-    @Test("All four Double Pinyin schemes inherit live date/time/timestamp and personal bigrams")
-    @MainActor
-    func allDoublePinyinSchemesParity() {
-        let settings = AetherSettings.shared
-        settings.resetToDefaults()
-        defer { settings.resetToDefaults() }
-
-        // Test live inline date/time across all 4 Double Pinyin layouts
-        let schemeLiveChecks: [(scheme: PinyinScheme, code: String, expectedWord: String, expectedComment: String)] = [
-            (.flypy, "riqi", "日期", "日期"),
-            (.flypy, "uijm", "时间", "时间"),
-            (.flypy, "jbtm", "今天", "今天"),
-            (.flypy, "xkqi", "星期", "星期"),
-            (.microsoft, "riqi", "日期", "日期"),
-            (.microsoft, "uijm", "时间", "时间"),
-            (.microsoft, "jntm", "今天", "今天"),
-            (.microsoft, "x;qi", "星期", "星期"),
-            (.zrm, "riqi", "日期", "日期"),
-            (.zrm, "uijm", "时间", "时间"),
-            (.zrm, "jntm", "今天", "今天"),
-            (.zrm, "xyqi", "星期", "星期"),
-            (.sogou, "riqi", "日期", "日期"),
-            (.sogou, "uijm", "时间", "时间"),
-            (.sogou, "jntm", "今天", "今天"),
-            (.sogou, "x;qi", "星期", "星期")
-        ]
-
-        for item in schemeLiveChecks {
-            let results = DoublePinyin.query(item.code, scheme: item.scheme)
-            #expect(results.first?.text == item.expectedWord, "\(item.scheme.title) \(item.code) #1 expected \(item.expectedWord), got \(results.prefix(4).map(\.text))")
-            #expect(results.contains(where: { $0.isVMode && $0.comment == item.expectedComment }),
-                    "\(item.scheme.title) \(item.code) missing live \(item.expectedComment) candidate in \(results.prefix(6).map { "\($0.text)[\($0.comment ?? "")]" })")
-        }
-
-        // Disabling inline date/time also suppresses Double Pinyin live candidates
-        settings.isInlineDateTimeEnabled = false
-        let flypyNoLive = DoublePinyin.query("uijm", scheme: .flypy)
-        #expect(flypyNoLive.first?.text == "时间")
-        #expect(!flypyNoLive.contains(where: { $0.isVMode }))
-        settings.isInlineDateTimeEnabled = true
-    }
-
     @Test("Wubi 86 direct codes, completions, and z-pinyin reverse lookup filter out V-Mode artifacts")
-    @MainActor
     func wubi86ComprehensiveVerification() {
-        let settings = AetherSettings.shared
-        settings.resetToDefaults()
-        defer { settings.resetToDefaults() }
-
         let engine = WubiEngine.shared
         #expect(engine.entryCount > 50_000)
         #expect(engine.characterCount > 5_000)
 
-        // Direct Wubi86 codes
         #expect(engine.query("g").first?.text == "一")
         #expect(engine.query("gggg").first?.text == "王")
         #expect(engine.query("wq").contains(where: { $0.text == "你" }))
 
-        // z-reverse lookup maps pinyin to Wubi codes and excludes VMode date candidates
         let zRiqi = engine.query("zriqi")
         #expect(zRiqi.contains(where: { $0.text == "日期" && ($0.comment?.isEmpty == false) }))
         #expect(!zRiqi.contains(where: { $0.text.contains("年") && $0.text.contains("月") }))
     }
 
     @Test("Cross-subsystem integration: U-Mode chaizi, Emoji, English mix, Traditional Chinese, SmartPunctuation, PanguSpacing")
-    @MainActor
     func crossSubsystemFeatureMatrix() {
-        let settings = AetherSettings.shared
-        settings.resetToDefaults()
-        defer { settings.resetToDefaults() }
-
         // 1. U-Mode chaizi
         let huoHuo = UModeChaiziEngine.shared.query("uhuohuo")
         #expect(huoHuo.contains(where: { $0.text == "炎" }))
@@ -155,7 +101,7 @@ struct FullFeatureMatrixTests {
 
         // 4. SmartPunctuation context protection (versions, decimals, URLs, emails, auto-pairs)
         let punct = SmartPunctuation()
-        #expect(punct.convertWithContext(char: ".", precedingText: "v3.8", autoPairEnabled: true).text == ".")
+        #expect(punct.convertWithContext(char: ".", precedingText: "v3.9", autoPairEnabled: true).text == ".")
         #expect(punct.convertWithContext(char: ".", precedingText: "https://aethernative", autoPairEnabled: true).text == ".")
         #expect(punct.convertWithContext(char: ":", precedingText: "12", autoPairEnabled: true).text == ":")
         #expect(punct.convertWithContext(char: ",", precedingText: "3.14", autoPairEnabled: true).text == "，")
@@ -166,7 +112,7 @@ struct FullFeatureMatrixTests {
         let pangu = PanguSpacing.shared
         #expect(pangu.spacing("使用AetherKey输入法") == "使用 AetherKey 输入法")
         #expect(pangu.formatCommitText(preceding: "c", committing: "输入法") == " 输入法")
-        #expect(pangu.formatCommitText(preceding: "法", committing: "3.8") == " 3.8")
+        #expect(pangu.formatCommitText(preceding: "法", committing: "3.9") == " 3.9")
         #expect(pangu.formatCommitText(preceding: "(", committing: "中文") == "中文")
 
         // 6. Traditional Chinese conversion
@@ -174,31 +120,27 @@ struct FullFeatureMatrixTests {
         #expect(trad.contains("軟體") || trad.contains("軟") || trad.contains("開發"))
     }
 
-    @Test("Clipboard privacy filter, QuickSnippets CRUD, and Lexicon JSON/TSV backup roundtrip")
-    @MainActor
+    @Test("Clipboard history store, QuickSnippets CRUD, and Lexicon JSON/TSV backup roundtrip")
     func clipboardSnippetsAndLexiconRoundtrip() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aetherkey-matrix-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        // Clipboard history store recording, search & pin/clear
         let clipboard = ClipboardHistoryStore(storageURL: dir.appendingPathComponent("clipboard.json"))
-        clipboard.recordText("今天发布 3.8.0 版本")
+        clipboard.recordText("今天发布 3.9.0 版本")
         clipboard.recordText("测试第二条剪贴板内容")
-        #expect(clipboard.search("3.8.0").first?.text == "今天发布 3.8.0 版本")
+        #expect(clipboard.search("3.9.0").first?.text == "今天发布 3.9.0 版本")
         if let firstID = clipboard.items.first?.id {
             clipboard.togglePin(id: firstID)
             clipboard.clearUnpinned()
             #expect(clipboard.items.count == 1)
         }
 
-        // QuickSnippets CRUD & shortcut lookup
         let snippets = QuickSnippetStore(storageURL: dir.appendingPathComponent("snippets.json"))
         let added = snippets.add(title: "邮箱", content: "dev@aethernative.com", shortcutCode: "mail")
         #expect(snippets.matchedByShortcut("mail").first?.content == "dev@aethernative.com")
         #expect(snippets.search("邮箱").first?.id == added.id)
 
-        // Full Lexicon JSON backup/restore including personal bigrams
         let lex1 = UserLexicon(storageURL: dir.appendingPathComponent("lex1.json"), saveDebounceInterval: 0.0)
         lex1.addCustomPhrase(pinyin: "gongsi", phrase: "星云原生科技")
         lex1.recordCommit(pinyin: "bushu", word: "部署")
@@ -215,5 +157,73 @@ struct FullFeatureMatrixTests {
         #expect(lex2.isPinned("星云原生科技", for: "gongsi"))
         #expect(lex2.isForgotten("公私", for: "gongsi"))
         #expect(lex2.preferredFollowers(after: "部署") == ["集群"])
+    }
+
+    @Test("3.9.0: Corrupted JSON storage files are safely quarantined to .corrupt and recover cleanly")
+    func corruptedPersistenceQuarantineAndRecovery() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aetherkey-corrupt-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let corruptPayload = Data("{ truncated json !!!".utf8)
+
+        let lexURL = dir.appendingPathComponent("user_lexicon.json")
+        try corruptPayload.write(to: lexURL)
+        let lex = UserLexicon(storageURL: lexURL, saveDebounceInterval: 0.0)
+        #expect(lex.learnedEntryCount == 0)
+        #expect(FileManager.default.fileExists(atPath: lexURL.appendingPathExtension("corrupt").path))
+        lex.addCustomPhrase(pinyin: "huifu", phrase: "恢复成功")
+        lex.flushPendingWrites()
+        let lexReloaded = UserLexicon(storageURL: lexURL, saveDebounceInterval: 0.0)
+        #expect(lexReloaded.allCustomPhrases().contains(where: { $0.phrase == "恢复成功" }))
+
+        let snipURL = dir.appendingPathComponent("snippets.json")
+        try corruptPayload.write(to: snipURL)
+        let snippets = QuickSnippetStore(storageURL: snipURL)
+        #expect(snippets.items.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: snipURL.appendingPathExtension("corrupt").path))
+        _ = snippets.add(title: "测试", content: "恢复内容", shortcutCode: "ok")
+        #expect(snippets.items.count == 1)
+
+        let clipURL = dir.appendingPathComponent("clipboard.json")
+        try corruptPayload.write(to: clipURL)
+        let clip = ClipboardHistoryStore(storageURL: clipURL)
+        #expect(clip.items.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: clipURL.appendingPathExtension("corrupt").path))
+        clip.recordText("恢复后的剪贴板")
+        #expect(clip.items.count == 1)
+    }
+
+    @Test("3.9.0: Engine query latency SLA benchmark (500 mixed queries stay well within real-time budget)")
+    func engineQueryLatencySLABenchmark() {
+        let engine = PinyinEngine.shared
+        engine.preload()
+        let wubi = WubiEngine.shared
+
+        let sampleInputs = [
+            "nihao", "weixin", "shurufa", "woquhunan", "woyaoyangezhixing",
+            "jintiantianqizhenhao", "nohao", "zhomgguo", "jsj", "yffs",
+            "mingtian", "sjc", "github", "gith", "chuangqianmingyueguang"
+        ]
+
+        let start = CFAbsoluteTimeGetCurrent()
+        var queryCount = 0
+        for round in 0..<25 {
+            for input in sampleInputs {
+                let res = engine.query(rawInput: input)
+                #expect(!res.isEmpty)
+                queryCount += 1
+            }
+            _ = DoublePinyin.query(round % 2 == 0 ? "nihc" : "uijm", scheme: .flypy)
+            _ = DoublePinyin.query("x;qi", scheme: .microsoft)
+            _ = wubi.query(round % 2 == 0 ? "gggg" : "wq")
+            _ = VModeCalculator.shared.candidates(for: round % 2 == 0 ? "v100km" : "v(12+34)*5")
+            _ = UModeChaiziEngine.shared.query("uhuohuo")
+            queryCount += 5
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        let avgMs = elapsedMs / Double(queryCount)
+        #expect(queryCount == 500)
+        #expect(avgMs < 5.0, "Average query latency \(String(format: "%.2f", avgMs)) ms exceeded 5.0 ms SLA (total \(String(format: "%.1f", elapsedMs)) ms for \(queryCount) queries)")
     }
 }

@@ -971,7 +971,11 @@ public final class UserLexicon: @unchecked Sendable {
     private func loadFromDisk() {
         guard FileManager.default.fileExists(atPath: storageURL.path),
               let data = try? Data(contentsOf: storageURL),
-              let decoded = try? JSONDecoder().decode(PersistedData.self, from: data) else {
+              !data.isEmpty else {
+            return
+        }
+        guard let decoded = try? JSONDecoder().decode(PersistedData.self, from: data) else {
+            Self.quarantineCorruptFile(at: storageURL)
             return
         }
         let sanitized = sanitizeSnapshot(decoded)
@@ -984,6 +988,12 @@ public final class UserLexicon: @unchecked Sendable {
         self.userBigrams = sanitized.userBigrams ?? [:]
         recomputeLearnedEntryCountLocked()
         lock.unlock()
+    }
+
+    private static func quarantineCorruptFile(at url: URL) {
+        let backupURL = url.appendingPathExtension("corrupt")
+        try? FileManager.default.removeItem(at: backupURL)
+        try? FileManager.default.moveItem(at: url, to: backupURL)
     }
     
     private func saveToDiskAsync(_ snapshot: PersistedData) {

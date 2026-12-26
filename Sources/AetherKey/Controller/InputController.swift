@@ -223,7 +223,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             dictionaryTitle = "\(count) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)"
         }
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.8.0") · \(dictionaryTitle)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.9.0") · \(dictionaryTitle)",
             action: nil,
             keyEquivalent: ""
         )

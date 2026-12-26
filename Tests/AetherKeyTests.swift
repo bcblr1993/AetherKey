@@ -5217,4 +5217,202 @@ extension CompositionEditingTests {
         }
         #expect(hits == benchmark.count, "100-case benchmark misses (\(hits)/\(benchmark.count)): \(misses.joined(separator: "; "))")
     }
+
+    @Test("3.8.0: All four Double Pinyin schemes inherit live date/time/timestamp and personal bigrams")
+    @MainActor
+    func allDoublePinyinSchemesParity() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+
+        let schemeLiveChecks: [(scheme: PinyinScheme, code: String, expectedWord: String, expectedComment: String)] = [
+            (.flypy, "riqi", "日期", "日期"),
+            (.flypy, "uijm", "时间", "时间"),
+            (.flypy, "jbtm", "今天", "今天"),
+            (.flypy, "xkqi", "星期", "星期"),
+            (.microsoft, "riqi", "日期", "日期"),
+            (.microsoft, "uijm", "时间", "时间"),
+            (.microsoft, "jntm", "今天", "今天"),
+            (.microsoft, "x;qi", "星期", "星期"),
+            (.zrm, "riqi", "日期", "日期"),
+            (.zrm, "uijm", "时间", "时间"),
+            (.zrm, "jntm", "今天", "今天"),
+            (.zrm, "xyqi", "星期", "星期"),
+            (.sogou, "riqi", "日期", "日期"),
+            (.sogou, "uijm", "时间", "时间"),
+            (.sogou, "jntm", "今天", "今天"),
+            (.sogou, "x;qi", "星期", "星期")
+        ]
+
+        for item in schemeLiveChecks {
+            let results = DoublePinyin.query(item.code, scheme: item.scheme)
+            #expect(results.first?.text == item.expectedWord, "\(item.scheme.title) \(item.code) #1 expected \(item.expectedWord), got \(results.prefix(4).map(\.text))")
+            #expect(results.contains(where: { $0.isVMode && $0.comment == item.expectedComment }),
+                    "\(item.scheme.title) \(item.code) missing live \(item.expectedComment) candidate")
+        }
+
+        settings.isInlineDateTimeEnabled = false
+        let flypyNoLive = DoublePinyin.query("uijm", scheme: .flypy)
+        #expect(flypyNoLive.first?.text == "时间")
+        #expect(!flypyNoLive.contains(where: { $0.isVMode }))
+        settings.isInlineDateTimeEnabled = true
+    }
+
+    @Test("3.9.0: End-to-end interactive AetherInputController across Full Pinyin, V-Mode units, Double Pinyin, Wubi86, and U-Mode")
+    @MainActor
+    func endToEndInteractiveControllerAllModes() throws {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+
+        let client = MockTextInputClient()
+        let controller = try #require(AetherInputController(server: nil, delegate: nil, client: client))
+        controller.activateServer(client)
+        defer { controller.deactivateServer(client) }
+
+        func resetSession() {
+            controller.deactivateServer(client)
+            client.insertedText = ""
+            client.markedText = ""
+            controller.activateServer(client)
+        }
+        func sendKey(_ chars: String, keyCode: UInt16 = 0, flags: NSEvent.ModifierFlags = []) {
+            guard let ev = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0, context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: keyCode
+            ) else { return }
+            _ = controller.handle(ev, client: client)
+        }
+        func typeString(_ s: String) {
+            for ch in s { sendKey(String(ch)) }
+        }
+
+        // 1. Full Pinyin + mid-composition cursor editing + Space commit
+        resetSession()
+        typeString("nihaxo")
+        sendKey("\u{F702}", keyCode: 123) // Left before 'o'
+        sendKey("\u{7F}", keyCode: 51)    // Delete 'x'
+        sendKey(" ", keyCode: 49)         // Commit #1
+        #expect(client.insertedText == "你好", "Mid-composition edit expected 你好, got \(client.insertedText)")
+
+        // 2. Bracket select-first-char ([) for 以词定字
+        settings.bracketKeyBehavior = .wordToChar
+        resetSession()
+        typeString("nihao")
+        sendKey("[", keyCode: 33)
+        #expect(client.insertedText == "你", "Bracket [ select first char expected 你, got \(client.insertedText)")
+        settings.bracketKeyBehavior = .paging
+
+        // 3. V-Mode interactive unit conversion: v10kg + '2' -> commits "20 斤" directly
+        resetSession()
+        typeString("v10kg")
+        sendKey("2", keyCode: 19)
+        #expect(client.insertedText == "20 斤", "v10kg + 2 expected 20 斤, got \(client.insertedText)")
+
+        // V-Mode extendable unit: v100m + '2' builds v100m2, then Space commits "1076.39 ft²"
+        resetSession()
+        typeString("v100m")
+        sendKey("2", keyCode: 19)
+        sendKey(" ", keyCode: 49)
+        #expect(client.insertedText == "1076.39 ft²", "v100m + 2 + Space expected 1076.39 ft², got \(client.insertedText)")
+
+        // 4. Double Pinyin interactive typing (Flypy nihc -> 你好, Microsoft x;qi -> 星期 & nihk -> 你好)
+        settings.pinyinScheme = .flypy
+        resetSession()
+        typeString("nihc")
+        sendKey(" ", keyCode: 49)
+        #expect(client.insertedText == "你好", "Flypy nihc expected 你好, got \(client.insertedText)")
+
+        settings.pinyinScheme = .microsoft
+        resetSession()
+        typeString("x;qi")
+        sendKey(" ", keyCode: 49)
+        #expect(client.insertedText == "星期", "Microsoft x;qi expected 星期, got \(client.insertedText)")
+
+        resetSession()
+        typeString("nihk")
+        sendKey(" ", keyCode: 49)
+        #expect(client.insertedText == "你好", "Microsoft nihk expected 你好, got \(client.insertedText)")
+
+        // 5. Wubi 86 direct code & z-pinyin reverse lookup
+        settings.pinyinScheme = .wubi86
+        resetSession()
+        typeString("gggg")
+        sendKey(" ", keyCode: 49)
+        #expect(client.insertedText == "王", "Wubi gggg expected 王, got \(client.insertedText)")
+
+        resetSession()
+        typeString("zriqi")
+        sendKey(" ", keyCode: 49)
+        #expect(client.insertedText == "日期", "Wubi zriqi expected 日期, got \(client.insertedText)")
+
+        // 6. U-Mode chaizi interactive typing
+        settings.pinyinScheme = .full
+        resetSession()
+        typeString("uhuohuo")
+        sendKey(" ", keyCode: 49)
+        #expect(client.insertedText == "炎", "U-Mode uhuohuo expected 炎, got \(client.insertedText)")
+    }
+
+    @Test("3.9.0: 2,000-step multi-mode randomized fuzz stress test (0 crashes, 0 deadlocks, clean teardown)")
+    @MainActor
+    func multiMode2000StepFuzzStressTest() throws {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+
+        let client = MockTextInputClient()
+        let controller = try #require(AetherInputController(server: nil, delegate: nil, client: client))
+        controller.activateServer(client)
+
+        var seed: UInt64 = 0xAE74_E202_6122_6006
+        func nextRand() -> UInt64 {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return seed >> 33
+        }
+
+        let letters = Array("abcdefghijklmnopqrstuvwxyz")
+        let digits = Array("0123456789")
+        let puncts = Array(",.?!;:'\"()[]+-*/^%")
+        let schemes = PinyinScheme.allCases
+
+        for step in 0..<2_000 {
+            let r = Int(nextRand() % 100)
+            if step % 250 == 0 {
+                settings.pinyinScheme = schemes[(step / 250) % schemes.count]
+                settings.isFuzzyPinyinEnabled = (step % 500 == 0)
+                settings.isTraditionalChineseEnabled = (step % 750 == 0)
+            }
+            let ev: NSEvent?
+            if r < 48 {
+                let ch = String(letters[Int(nextRand()) % letters.count])
+                ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: ch, charactersIgnoringModifiers: ch, isARepeat: false, keyCode: 0)
+            } else if r < 60 {
+                let ch = String(digits[Int(nextRand()) % digits.count])
+                ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: ch, charactersIgnoringModifiers: ch, isARepeat: false, keyCode: 0)
+            } else if r < 72 {
+                let ch = String(puncts[Int(nextRand()) % puncts.count])
+                ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: ch, charactersIgnoringModifiers: ch, isARepeat: false, keyCode: 0)
+            } else if r < 80 {
+                ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)
+            } else if r < 87 {
+                ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{7F}", charactersIgnoringModifiers: "\u{7F}", isARepeat: false, keyCode: 51)
+            } else if r < 92 {
+                let isLeft = (r % 2 == 0)
+                ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: isLeft ? "\u{F702}" : "\u{F703}", charactersIgnoringModifiers: isLeft ? "\u{F702}" : "\u{F703}", isARepeat: false, keyCode: isLeft ? 123 : 124)
+            } else if r < 96 {
+                ev = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53)
+            } else {
+                controller.deactivateServer(client)
+                controller.activateServer(client)
+                ev = nil
+            }
+            if let ev {
+                _ = controller.handle(ev, client: client)
+            }
+        }
+
+        controller.deactivateServer(client)
+        #expect(client.markedText.isEmpty, "Marked text must be completely cleared after fuzz teardown")
+    }
 }

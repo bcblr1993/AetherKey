@@ -266,8 +266,13 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
     private func loadFromDisk() {
         guard FileManager.default.fileExists(atPath: storageURL.path),
               let data = try? Data(contentsOf: storageURL),
-              !data.isEmpty,
-              let decoded = try? JSONDecoder().decode([QuickSnippet].self, from: data) else {
+              !data.isEmpty else {
+            return
+        }
+        guard let decoded = try? JSONDecoder().decode([QuickSnippet].self, from: data) else {
+            let backupURL = storageURL.appendingPathExtension("corrupt")
+            try? FileManager.default.removeItem(at: backupURL)
+            try? FileManager.default.moveItem(at: storageURL, to: backupURL)
             return
         }
         let sorted = Self.sorted(decoded)
@@ -525,8 +530,13 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     private func loadFromDisk() {
         guard FileManager.default.fileExists(atPath: storageURL.path),
               let data = try? Data(contentsOf: storageURL),
-              !data.isEmpty,
-              let decoded = try? JSONDecoder().decode([ClipboardItem].self, from: data) else {
+              !data.isEmpty else {
+            return
+        }
+        guard let decoded = try? JSONDecoder().decode([ClipboardItem].self, from: data) else {
+            let backupURL = storageURL.appendingPathExtension("corrupt")
+            try? FileManager.default.removeItem(at: backupURL)
+            try? FileManager.default.moveItem(at: storageURL, to: backupURL)
             return
         }
         let sorted = Self.sortedAndTrimmed(decoded, maxItems: maxItems)
