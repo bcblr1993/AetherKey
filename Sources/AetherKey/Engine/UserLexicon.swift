@@ -428,6 +428,54 @@ public final class UserLexicon: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Returns top personally learned bigram pairs sorted by usage count descending.
+    public func allLearnedBigrams(limit: Int = 50) -> [(prev: String, next: String, count: Int)] {
+        guard limit > 0 else { return [] }
+        lock.lock()
+        var rows: [(prev: String, next: String, count: Int)] = []
+        for (prev, followers) in userBigrams {
+            for (next, count) in followers where count > 0 {
+                rows.append((prev, next, count))
+            }
+        }
+        lock.unlock()
+        rows.sort { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            if lhs.prev != rhs.prev { return lhs.prev < rhs.prev }
+            return lhs.next < rhs.next
+        }
+        return Array(rows.prefix(limit))
+    }
+
+    /// Removes a specific learned personal bigram pair.
+    public func removeBigram(prev: String, next: String) {
+        let p = prev.trimmingCharacters(in: .whitespacesAndNewlines)
+        let n = next.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty, !n.isEmpty else { return }
+        lock.lock()
+        if var followers = userBigrams[p], followers.removeValue(forKey: n) != nil {
+            if followers.isEmpty {
+                userBigrams.removeValue(forKey: p)
+            } else {
+                userBigrams[p] = followers
+            }
+            persistLocked()
+        }
+        lock.unlock()
+    }
+
+    /// Clears all learned personal bigrams while keeping unigram word frequencies and custom phrases intact.
+    public func clearLearnedBigrams() {
+        lock.lock()
+        guard !userBigrams.isEmpty else {
+            lock.unlock()
+            return
+        }
+        userBigrams.removeAll()
+        persistLocked()
+        lock.unlock()
+    }
+
     // MARK: - Lexicon Export & Import
 
     /// Exports the full user lexicon (frequencies, custom phrases, pinned & forgotten words) as pretty-printed JSON data.

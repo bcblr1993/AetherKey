@@ -1578,8 +1578,8 @@ public final class PinyinEngine: Sendable {
 
         candidates = CandidateRanking.merge(text: candidates, input: input)
 
-        // Live Date / Time / Weekday inline candidates (WeChat-IME-style: riqi/rq, shijian/sj, xingqi/xq, jintian)
-        if !hasExplicitApostrophe {
+        // Live Date / Time / Weekday / Timestamp inline candidates (WeChat-IME-style)
+        if !hasExplicitApostrophe, AetherSettings.shared.isInlineDateTimeEnabled {
             let liveDT = VModeCalculator.shared.liveDateTimeCandidates(for: stripped)
             if !liveDT.isEmpty {
                 var dtSlot = min(3, candidates.count)

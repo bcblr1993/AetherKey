@@ -5111,4 +5111,110 @@ extension CompositionEditingTests {
         #expect(frame2.width <= tinyVirtualScreen.width)
         #expect(frame2.height <= tinyVirtualScreen.height)
     }
+
+    @Test("3.7.0: Expanded inline live date/time/timestamp candidates, toggle, and personal bigram management APIs")
+    @MainActor
+    func inlineProductivityAndBigramManagement() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        // Tomorrow / yesterday / year / Unix timestamp inline candidates without displacing #1
+        let mt = engine.query(rawInput: "mingtian")
+        #expect(mt.first?.text == "明天")
+        #expect(mt.contains(where: { $0.isVMode && $0.comment == "明天" && $0.text.contains("年") }))
+
+        let zt = engine.query(rawInput: "zuotian")
+        #expect(zt.first?.text == "昨天")
+        #expect(zt.contains(where: { $0.isVMode && $0.comment == "昨天" && $0.text.contains("年") }))
+
+        let jn = engine.query(rawInput: "jinnian")
+        #expect(jn.first?.text == "今年")
+        #expect(jn.contains(where: { $0.isVMode && $0.comment == "今年" && $0.text.hasSuffix("年") }))
+
+        let sjc = engine.query(rawInput: "sjc")
+        #expect(sjc.contains(where: { $0.isVMode && $0.comment == "时间戳 (秒)" && $0.text.count >= 10 }))
+        #expect(sjc.contains(where: { $0.isVMode && $0.comment == "时间戳 (毫秒)" && $0.text.count >= 13 }))
+
+        // Disabling setting suppresses inline date/time candidates cleanly
+        settings.isInlineDateTimeEnabled = false
+        let mtDisabled = engine.query(rawInput: "mingtian")
+        #expect(mtDisabled.first?.text == "明天")
+        #expect(!mtDisabled.contains(where: { $0.isVMode }))
+        settings.isInlineDateTimeEnabled = true
+
+        // Personal bigram inspection, removal, and clearing
+        let url = v2TempURL()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let lex = UserLexicon(storageURL: url, saveDebounceInterval: 0.0)
+        lex.recordBigram(prev: "本地", next: "验证")
+        lex.recordBigram(prev: "本地", next: "验证")
+        lex.recordBigram(prev: "离线", next: "模型")
+        let all = lex.allLearnedBigrams(limit: 10)
+        #expect(all.count == 2)
+        #expect(all.first?.prev == "本地" && all.first?.next == "验证" && all.first?.count == 2)
+        lex.removeBigram(prev: "本地", next: "验证")
+        #expect(lex.learnedBigramCount == 1)
+        lex.clearLearnedBigrams()
+        #expect(lex.learnedBigramCount == 0)
+    }
+
+    @Test("3.7.0: Comprehensive 100-case Offline Top-1 Accuracy Regression Benchmark")
+    @MainActor
+    func comprehensive100CaseOfflineAccuracyBenchmark() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        let benchmark: [(String, String)] = [
+            // Everyday conversation (24)
+            ("nihao", "你好"), ("doushi", "都是"), ("weixin", "微信"), ("youxi", "游戏"),
+            ("shide", "是的"), ("shiba", "是吧"), ("ganma", "干嘛"), ("meishi", "没事"),
+            ("shishi", "试试"), ("haixing", "还行"), ("shoudao", "收到"), ("meimaobing", "没毛病"),
+            ("zenmele", "怎么了"), ("shenme", "什么"), ("keyi", "可以"), ("meiyou", "没有"),
+            ("jintian", "今天"), ("mingtian", "明天"), ("zuotian", "昨天"), ("jinnian", "今年"),
+            ("xianzai", "现在"), ("yijing", "已经"), ("suoyi", "所以"), ("yinwei", "因为"),
+            // Software engineering & office (20)
+            ("benji", "本机"), ("yunwei", "运维"), ("qianduan", "前端"), ("houduan", "后端"),
+            ("gaojing", "告警"), ("yichang", "异常"), ("shangxian", "上线"), ("tice", "提测"),
+            ("weiqianduan", "微前端"), ("shujuku", "数据库"), ("fuwuqi", "服务器"), ("zhinengti", "智能体"),
+            ("shurufa", "输入法"), ("banben", "版本"), ("daima", "代码"), ("rizhi", "日志"),
+            ("youhua", "优化"), ("bushu", "部署"), ("fabu", "发布"), ("xiangmu", "项目"),
+            // Long sentences & nasal/glide boundaries (16)
+            ("woquxian", "我去西安"), ("woquhunan", "我去湖南"), ("woquhenan", "我去河南"),
+            ("woqujinan", "我去济南"), ("woyaoyangezhixing", "我要严格执行"), ("dangewenjian", "单个文件"),
+            ("xiangeini", "先给你"), ("mingtianshixingqiwu", "明天是星期五"), ("qingshurunidemima", "请输入你的密码"),
+            ("kanxiayoumeiyouwenti", "看下有没有问题"), ("nishizaijiama", "你是在家吗"),
+            ("jintiantianqizhenhao", "今天天气真好"), ("woyihuirjiudao", "我一会儿就到"), ("wodekendingmeiwenti", "我的肯定没问题"),
+            ("womenyiqichifanba", "我们一起吃饭吧"), ("qingbangwoxiugaiyixia", "请帮我修改一下"),
+            // Smart typo correction: transposition + digraph + QWERTY spatial (16)
+            ("zhehzong", "这种"), ("dianwnag", "电网"), ("yemain", "页面"), ("tupain", "图片"),
+            ("ruanjain", "软件"), ("bagnwo", "帮我"), ("gongnegn", "功能"), ("zhge", "这个"),
+            ("nohao", "你好"), ("woxiamg", "我想"), ("zhomgguo", "中国"), ("shijiam", "时间"),
+            ("weixim", "微信"), ("chrngxu", "程序"), ("diabnao", "电脑"), ("kintian", "今天"),
+            // Jianpin, idioms, China places, poetry & English mix (24)
+            ("jsj", "计算机"), ("sjk", "数据库"), ("fwq", "服务器"), ("yffs", "一帆风顺"),
+            ("yishierniao", "一石二鸟"), ("zhongguancun", "中关村"), ("hangzhou", "杭州"), ("shenzhen", "深圳"),
+            ("chongqing", "重庆"), ("guangzhou", "广州"), ("beijing", "北京"), ("shanghai", "上海"),
+            ("chuangqianmingyueguang", "床前明月光"), ("chunmianbujuexiao", "春眠不觉晓"),
+            ("renmin", "人民"), ("gongsi", "公司"), ("ok", "OK"), ("github", "GitHub"),
+            ("gith", "GitHub"), ("dock", "Docker"), ("bzhan", "B站"), ("upzhu", "UP主"),
+            ("iphone", "iPhone"), ("macos", "macOS")
+        ]
+        #expect(benchmark.count == 100)
+
+        var hits = 0
+        var misses: [String] = []
+        for (input, expected) in benchmark {
+            let actual = engine.query(rawInput: input).first?.text ?? "<empty>"
+            if actual == expected {
+                hits += 1
+            } else {
+                misses.append("\(input): expected \(expected), got \(actual)")
+            }
+        }
+        #expect(hits == benchmark.count, "100-case benchmark misses (\(hits)/\(benchmark.count)): \(misses.joined(separator: "; "))")
+    }
 }

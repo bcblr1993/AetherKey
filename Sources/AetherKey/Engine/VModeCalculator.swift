@@ -63,8 +63,9 @@ public final class VModeCalculator: Sendable {
         return buffer.dropFirst().allSatisfy { $0.isASCII && $0.isLetter }
     }
 
-    /// Inline real-time date/time/weekday candidates surfaced directly for everyday pinyin queries
-    /// (`riqi`/`rq`, `shijian`/`sj`, `xingqi`/`xq`, `jintian`) without requiring the `v` prefix.
+    /// Inline real-time date/time/weekday/timestamp candidates surfaced directly for everyday pinyin queries
+    /// (`riqi`/`rq`, `shijian`/`sj`, `xingqi`/`xq`, `jintian`, `mingtian`, `zuotian`, `jinnian`, `shijianchuo`/`sjc`)
+    /// without requiring the `v` prefix.
     public func liveDateTimeCandidates(for stripped: String, now: Date = Date()) -> [Candidate] {
         switch stripped {
         case "riqi", "rq":
@@ -78,11 +79,38 @@ public final class VModeCalculator: Sendable {
             return [
                 Candidate(text: zh, comment: "今天", isVMode: true)
             ]
+        case "mingtian":
+            let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: now) ?? now.addingTimeInterval(86_400)
+            let (zh, iso) = formatters.withLock { ($0.dateZhCompact.string(from: tomorrow), $0.dateISO.string(from: tomorrow)) }
+            return [
+                Candidate(text: zh, comment: "明天", isVMode: true),
+                Candidate(text: iso, comment: "明天", isVMode: true)
+            ]
+        case "zuotian":
+            let yesterday = Calendar.current.date(byAdding: .day, value: -1, to: now) ?? now.addingTimeInterval(-86_400)
+            let (zh, iso) = formatters.withLock { ($0.dateZhCompact.string(from: yesterday), $0.dateISO.string(from: yesterday)) }
+            return [
+                Candidate(text: zh, comment: "昨天", isVMode: true),
+                Candidate(text: iso, comment: "昨天", isVMode: true)
+            ]
+        case "jinnian":
+            let year = Calendar.current.component(.year, from: now)
+            return [
+                Candidate(text: "\(year)年", comment: "今年", isVMode: true)
+            ]
         case "shijian", "sj":
             let (short, full) = formatters.withLock { ($0.timeShort.string(from: now), $0.timeFull.string(from: now)) }
             return [
                 Candidate(text: short, comment: "时间", isVMode: true),
                 Candidate(text: full, comment: "时间", isVMode: true)
+            ]
+        case "shijianchuo", "sjc":
+            let epoch = now.timeIntervalSince1970
+            let seconds = Int64(epoch)
+            let millis = Int64((epoch * 1000.0).rounded())
+            return [
+                Candidate(text: String(seconds), comment: "时间戳 (秒)", isVMode: true),
+                Candidate(text: String(millis), comment: "时间戳 (毫秒)", isVMode: true)
             ]
         case "xingqi", "xq":
             let weekday = formatters.withLock { $0.weekdayZh.string(from: now) }

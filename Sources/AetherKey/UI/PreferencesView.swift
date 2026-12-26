@@ -47,6 +47,13 @@ public struct PreferencesView: View {
         var id: String { "\(pinyin)\u{0}\(word)" }
     }
 
+    private struct LearnedBigramItem: Identifiable, Hashable {
+        let prev: String
+        let next: String
+        let count: Int
+        var id: String { "\(prev)\u{0}\(next)" }
+    }
+
     @ObservedObject private var settings = AetherSettings.shared
     @ObservedObject private var snippetStore = QuickSnippetStore.shared
     @ObservedObject private var clipboardStore = ClipboardHistoryStore.shared
@@ -62,7 +69,9 @@ public struct PreferencesView: View {
     @State private var customList: [CustomPhraseItem] = []
     @State private var pinnedList: [LexiconWordItem] = []
     @State private var forgottenList: [LexiconWordItem] = []
+    @State private var bigramList: [LearnedBigramItem] = []
     @State private var learnedCount: Int = 0
+    @State private var learnedBigramCount: Int = 0
     @State private var totalChars: Int = 0
     @State private var importMode: UserLexicon.ImportMode = .merge
     @State private var statusBanner: String = ""
@@ -288,6 +297,12 @@ public struct PreferencesView: View {
                     title: "中英混输与高频英文词",
                     desc: "支持在中文模式下直接输入 MacBook、API、B站、ChatGPT 等中英混输与英文高频词汇。",
                     isOn: $settings.isEnglishMixEnabled
+                )
+                Divider()
+                settingToggleRow(
+                    title: "实时日期 / 时间 / 时间戳直出",
+                    desc: "输入 riqi、shijian、xingqi、jintian、mingtian、zuotian、jinnian 或 sjc 时自动在候选栏提供实时结果。",
+                    isOn: $settings.isInlineDateTimeEnabled
                 )
                 Divider()
                 settingPickerRow(
@@ -665,6 +680,7 @@ public struct PreferencesView: View {
                         statBox(value: settings.pinyinScheme == .wubi86 ? WubiEngine.shared.entryCount.formatted() : PinyinLexicon.entryCount.formatted(), label: settings.pinyinScheme == .wubi86 ? "五笔字词编码" : "内置高频词条")
                         statBox(value: settings.pinyinScheme == .wubi86 ? WubiEngine.shared.characterCount.formatted() : "\(PinyinLexicon.allSyllables.count)", label: settings.pinyinScheme == .wubi86 ? "五笔单字覆盖" : "标准普通话音节")
                         statBox(value: "\(learnedCount)", label: "用户习得词条")
+                        statBox(value: "\(learnedBigramCount)", label: "语境搭配学习")
                         statBox(value: "\(totalChars)", label: "累计上屏字数")
                     }
                     
@@ -865,6 +881,53 @@ public struct PreferencesView: View {
                                     .background(Color.primary.opacity(0.035))
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
                                 }
+                            }
+                        }
+                    }
+                    .padding(20)
+                }
+            }
+
+            if !bigramList.isEmpty {
+                PreferencesCard() {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Label("个人语境搭配（离线 Bigram · \(learnedBigramCount) 组）", systemImage: "link.circle.fill")
+                                .font(.system(size: 14, weight: .bold))
+                            Spacer()
+                            Button("清空语境搭配") {
+                                UserLexicon.shared.clearLearnedBigrams()
+                                refreshStats()
+                                isStatusError = false
+                                statusBanner = "已清空个人语境搭配"
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        Text("纯本地记录你常用的前后词衔接，用于提升整句解码与连打命中率；退格回删会自动撤销对应学习。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        VStack(spacing: 5) {
+                            ForEach(bigramList.prefix(20)) { item in
+                                HStack {
+                                    Text("\(item.prev) → \(item.next)")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                    Spacer()
+                                    Text("×\(item.count)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                    Button("移除") {
+                                        UserLexicon.shared.removeBigram(prev: item.prev, next: item.next)
+                                        refreshStats()
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.primary.opacity(0.035))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
                             }
                         }
                     }
@@ -1371,6 +1434,10 @@ public struct PreferencesView: View {
             .map { LexiconWordItem(pinyin: $0.pinyin, word: $0.word) }
             .filter { seenForgotten.insert($0.id).inserted }
         learnedCount = UserLexicon.shared.learnedEntryCount
+        learnedBigramCount = UserLexicon.shared.learnedBigramCount
+        bigramList = UserLexicon.shared.allLearnedBigrams(limit: 30).map {
+            LearnedBigramItem(prev: $0.prev, next: $0.next, count: $0.count)
+        }
         totalChars = UserLexicon.shared.totalCommittedCharacters
     }
 

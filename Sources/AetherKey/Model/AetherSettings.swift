@@ -176,6 +176,7 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         static let customAppDefaultModes = "aetherkey.settings.customAppDefaultModes"
         static let emojiSuggestionStyle = "aetherkey.settings.emojiSuggestionStyle"
         static let englishMix = "aetherkey.settings.englishMix"
+        static let inlineDateTime = "aetherkey.settings.inlineDateTime"
         static let autoPairPunctuation = "aetherkey.settings.autoPairPunctuation"
         static let commaPeriodPaging = "aetherkey.settings.commaPeriodPaging"
         static let semicolonSecondCandidate = "aetherkey.settings.semicolonSecondCandidate"
@@ -287,6 +288,10 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         didSet { defaults.set(isEnglishMixEnabled, forKey: Keys.englishMix) }
     }
 
+    @Published public var isInlineDateTimeEnabled: Bool {
+        didSet { defaults.set(isInlineDateTimeEnabled, forKey: Keys.inlineDateTime) }
+    }
+
     @Published public var isAutoPairPunctuationEnabled: Bool {
         didSet { defaults.set(isAutoPairPunctuationEnabled, forKey: Keys.autoPairPunctuation) }
     }
@@ -380,6 +385,9 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         if defaults.object(forKey: Keys.englishMix) == nil {
             defaults.set(true, forKey: Keys.englishMix)
         }
+        if defaults.object(forKey: Keys.inlineDateTime) == nil {
+            defaults.set(true, forKey: Keys.inlineDateTime)
+        }
         if defaults.object(forKey: Keys.autoPairPunctuation) == nil {
             defaults.set(true, forKey: Keys.autoPairPunctuation)
         }
@@ -446,6 +454,7 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         let emojiRaw = defaults.string(forKey: Keys.emojiSuggestionStyle) ?? EmojiSuggestionStyle.smartPhrase.rawValue
         self.emojiSuggestionStyle = EmojiSuggestionStyle(rawValue: emojiRaw) ?? .smartPhrase
         self.isEnglishMixEnabled = defaults.bool(forKey: Keys.englishMix)
+        self.isInlineDateTimeEnabled = defaults.bool(forKey: Keys.inlineDateTime)
         self.isAutoPairPunctuationEnabled = defaults.bool(forKey: Keys.autoPairPunctuation)
         self.isCommaPeriodPagingEnabled = defaults.bool(forKey: Keys.commaPeriodPaging)
         self.isSemicolonSecondCandidateEnabled = defaults.bool(forKey: Keys.semicolonSecondCandidate)
@@ -512,6 +521,7 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         customAppDefaultModes = [:]
         emojiSuggestionStyle = .smartPhrase
         isEnglishMixEnabled = true
+        isInlineDateTimeEnabled = true
         isAutoPairPunctuationEnabled = true
         isCommaPeriodPagingEnabled = false
         isSemicolonSecondCandidateEnabled = false
