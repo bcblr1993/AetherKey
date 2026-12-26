@@ -193,7 +193,7 @@ public enum DoublePinyin {
 
     private static func abbreviationWords(for stripped: String) -> [String] {
         var result = (PinyinLexicon.commonAbbreviations[stripped] ?? [])
-            + Array((PinyinLexicon.weightedAbbreviations[stripped] ?? []).prefix(6))
+            + Array((PinyinLexicon.weightedAbbreviations(for: stripped) ?? []).prefix(6))
         let domains = AetherSettings.shared.enabledDomainLexicons
         if !domains.isEmpty && stripped.count >= 4 && stripped.count <= 10 {
             let domainAbbr = DomainLexiconStore.shared.abbreviationMatches(

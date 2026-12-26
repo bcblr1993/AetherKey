@@ -27,17 +27,27 @@ public final class LanguageModel: @unchecked Sendable {
         self.customResourceURL = resourceURL
     }
 
-    /// Preloads `lm.json` into memory if not already loaded.
+    /// Preloads the mmap-backed SQLite store (or `lm.json` fallback when custom URL is used).
     public func preload() {
+        if customResourceURL == nil, CoreLexiconStore.shared.isAvailable {
+            CoreLexiconStore.shared.preload()
+            return
+        }
         _ = loadModelDataIfNeeded()
     }
 
     /// Returns scaled log10 unigram probability (`round(log10(prob) * 100)`).
     public func unigramScore(for word: String) -> Double {
         guard !word.isEmpty else { return -800.0 }
-        let data = loadModelDataIfNeeded()
-        if let score = data.unigrams[word] {
-            return Double(score)
+        if customResourceURL == nil, CoreLexiconStore.shared.isAvailable {
+            if let score = CoreLexiconStore.shared.unigramScore(for: word) {
+                return Double(score)
+            }
+        } else {
+            let data = loadModelDataIfNeeded()
+            if let score = data.unigrams[word] {
+                return Double(score)
+            }
         }
         if let fallback = Self.fallbackUnigrams[word] {
             return fallback
@@ -53,6 +63,12 @@ public final class LanguageModel: @unchecked Sendable {
     /// Returns positive transition bonus for `(prev, next)` in the same `100 * log10` scale.
     public func bigramBonus(prev: String, next: String) -> Double {
         guard !prev.isEmpty, !next.isEmpty else { return 0.0 }
+        if customResourceURL == nil, CoreLexiconStore.shared.isAvailable {
+            if let bonus = CoreLexiconStore.shared.bigramBonus(prev: prev, next: next) {
+                return Double(bonus)
+            }
+            return Self.fallbackBigrams["\(prev)\t\(next)"] ?? 0.0
+        }
         let data = loadModelDataIfNeeded()
         let key = "\(prev)\t\(next)"
         if let bonus = data.bigrams[key] {

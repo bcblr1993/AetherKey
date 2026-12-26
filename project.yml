@@ -6,8 +6,8 @@ options:
 settings:
   MACOSX_DEPLOYMENT_TARGET: "14.0"
   SWIFT_VERSION: "6.0"
-  MARKETING_VERSION: "3.3.0"
-  CURRENT_PROJECT_VERSION: "2026122502"
+  MARKETING_VERSION: "3.4.0"
+  CURRENT_PROJECT_VERSION: "2026122601"
   ARCHS: "arm64"
 packages:
   Sparkle:
@@ -29,12 +29,11 @@ targets:
       - Resources/menubar.pdf
       - Resources/icon.png
       - Resources/AppIcon.icns
-      - Resources/lexicon.json
+      - Resources/core_lexicon.sqlite
       - Resources/characters.json
       - Resources/characters-source.json
       - Resources/Unihan-LICENSE.txt
       - Resources/emoji.json
-      - Resources/lm.json
       - Resources/english_lexicon.json
       - Resources/chaizi.json
       - Resources/extended_lexicon.sqlite

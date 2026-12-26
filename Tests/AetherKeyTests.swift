@@ -4923,4 +4923,45 @@ extension CompositionEditingTests {
         }
         #expect(hits == benchmark.count, "Benchmark misses: \(misses.joined(separator: "; "))")
     }
+
+    @Test("3.4.0: CoreLexiconStore read-only mmap SQLite serves phrases, abbreviations, unigrams, bigrams, and handles concurrency + missing DB")
+    func coreLexiconStoreReadOnlyMmapAndConcurrency() async {
+        let store = CoreLexiconStore.shared
+        store.preload()
+        #expect(store.isAvailable)
+        #expect(store.entryCount > 400_000)
+        #expect(store.phrases(for: "nihao")?.first == "你好")
+        #expect(store.phrases(for: "weiqianduan")?.first == "微前端")
+        #expect(store.abbreviationEntries(for: "jsj")?.contains(where: { $0.word == "计算机" }) == true)
+        #expect((store.unigramScore(for: "我们") ?? -999) > -400)
+        #expect((store.bigramBonus(prev: "一", next: "上午") ?? 0) > 0)
+        #expect(LanguageModel.shared.bigramBonus(prev: "明天", next: "是") > 0)
+
+        // Missing DB degrades gracefully without crashing
+        let missing = CoreLexiconStore(databaseURL: URL(fileURLWithPath: "/nonexistent/core_lexicon.sqlite"))
+        #expect(!missing.isAvailable)
+        #expect(missing.entryCount == 0)
+        #expect(missing.phrases(for: "nihao") == nil)
+        #expect(missing.abbreviationEntries(for: "jsj") == nil)
+        #expect(missing.unigramScore(for: "我们") == nil)
+        #expect(missing.bigramBonus(prev: "今天", next: "天气") == nil)
+
+        // Concurrent multi-thread queries stay deadlock-free and consistent
+        await withTaskGroup(of: Bool.self) { group in
+            for idx in 0..<6 {
+                group.addTask {
+                    for j in 0..<40 {
+                        let ok1 = store.phrases(for: (j % 2 == 0) ? "nihao" : "zhongguo")?.isEmpty == false
+                        let ok2 = store.abbreviationEntries(for: (idx % 2 == 0) ? "jsj" : "sjk")?.isEmpty == false
+                        let ok3 = store.unigramScore(for: "的") != nil
+                        if !(ok1 && ok2 && ok3) { return false }
+                    }
+                    return true
+                }
+            }
+            for await ok in group {
+                #expect(ok)
+            }
+        }
+    }
 }

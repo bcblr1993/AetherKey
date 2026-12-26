@@ -244,7 +244,7 @@ public final class UserLexicon: @unchecked Sendable {
         guard word.count <= 12, key.count <= 36 else { return false }
         if word.count >= 2 {
             if word.contains("鞥") { return false }
-            if word.contains("哽") && !(PinyinLexicon.commonPhrases[key]?.contains(word) ?? false) {
+            if word.contains("哽") && !(PinyinLexicon.phrases(for: key)?.contains(word) ?? false) {
                 return false
             }
         }

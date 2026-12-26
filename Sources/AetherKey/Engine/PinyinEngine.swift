@@ -874,8 +874,95 @@ public enum PinyinLexicon {
         "zuo": ["做", "作", "坐", "座", "左", "昨"],
     ]
 
-    public static let commonPhrases: [String: [String]] = PinyinLexicon.loadLexicon()
-    public static let entryCount: Int = PinyinLexicon.commonPhrases.values.reduce(0) { $0 + $1.count }
+    public typealias WeightedAbbreviationEntry = CoreLexiconStore.WeightedAbbreviationEntry
+
+    /// Total core lexicon phrase count (O(1) via mmap SQLite metadata when available).
+    public static var entryCount: Int {
+        let count = CoreLexiconStore.shared.entryCount
+        return count > 0 ? count : fallbackCommonPhrases.values.reduce(0) { $0 + $1.count }
+    }
+
+    /// Looks up ranked phrases for `key` via read-only mmap SQLite (`core_lexicon.sqlite`),
+    /// applying any in-code builtin overrides on top and falling back to JSON only if the DB is absent.
+    public static func phrases(for key: String) -> [String]? {
+        guard !key.isEmpty else { return nil }
+        if CoreLexiconStore.shared.isAvailable {
+            let base = CoreLexiconStore.shared.phrases(for: key)
+            return applyBuiltinOverrides(for: key, base: base)
+        }
+        return fallbackCommonPhrases[key]
+    }
+
+    /// Looks up precomputed weighted Jianpin abbreviation entries for `acronym`.
+    static func weightedAbbreviationEntries(for acronym: String) -> [WeightedAbbreviationEntry]? {
+        if CoreLexiconStore.shared.isAvailable {
+            return CoreLexiconStore.shared.abbreviationEntries(for: acronym)
+        }
+        return fallbackWeightedAbbreviationEntries[acronym]
+    }
+
+    /// Looks up precomputed weighted Jianpin words for `acronym`.
+    static func weightedAbbreviations(for acronym: String) -> [String]? {
+        weightedAbbreviationEntries(for: acronym)?.map(\.word)
+    }
+
+    private static func applyBuiltinOverrides(for key: String, base: [String]?) -> [String]? {
+        let placeWords = builtinPlacePhrases[key]
+        let coreWords = builtinCorePhrases[key]
+        let preferredWords = builtinPreferredFirstPhrases[key]
+        if placeWords == nil && coreWords == nil && preferredWords == nil {
+            return base
+        }
+
+        var result = base ?? []
+        if let placeWords {
+            if !result.isEmpty {
+                var seen = Set(result)
+                for w in placeWords where seen.insert(w).inserted {
+                    result.append(w)
+                }
+            } else {
+                result = placeWords
+            }
+        }
+        if let coreWords, let coreTop = coreWords.first {
+            if !result.isEmpty {
+                let lm = LanguageModel.shared
+                let existingTop = result[0]
+                let existingTopWeight = lm.wordWeight(for: existingTop)
+                let coreTopWeight = lm.wordWeight(for: coreTop)
+                let keepExistingTop = existingTop == coreTop
+                    || (result.contains(coreTop) && existingTopWeight > max(500.0, coreTopWeight))
+                if !keepExistingTop {
+                    for w in coreWords.reversed() {
+                        result.removeAll(where: { $0 == w })
+                        result.insert(w, at: 0)
+                    }
+                } else {
+                    for w in coreWords where !result.contains(w) {
+                        let wWeight = lm.wordWeight(for: w)
+                        if w.count >= 2,
+                           let insertIdx = (1..<result.count).first(where: { lm.wordWeight(for: result[$0]) < wWeight }) {
+                            result.insert(w, at: insertIdx)
+                        } else {
+                            result.append(w)
+                        }
+                    }
+                }
+            } else {
+                result = coreWords
+            }
+        }
+        if let preferredWords {
+            for w in preferredWords.reversed() {
+                result.removeAll(where: { $0 == w })
+                result.insert(w, at: 0)
+            }
+        }
+        return result.isEmpty ? nil : result
+    }
+
+    private static let fallbackCommonPhrases: [String: [String]] = PinyinLexicon.loadLexicon()
 
     /// Curated common place names (provinces, cities, districts, tech hubs, landmarks & transport hubs)
     public static let builtinPlacePhrases: [String: [String]] = [
@@ -1402,13 +1489,7 @@ public enum PinyinLexicon {
         "jttq": ["今天天气"]
     ]
 
-    struct WeightedAbbreviationEntry: Sendable {
-        let word: String
-        let syllables: [String]
-    }
-
-    static let weightedAbbreviationEntries: [String: [WeightedAbbreviationEntry]] = loadWeightedAbbreviationEntries()
-    static let weightedAbbreviations: [String: [String]] = weightedAbbreviationEntries.mapValues { $0.map(\.word) }
+    private static let fallbackWeightedAbbreviationEntries: [String: [WeightedAbbreviationEntry]] = loadWeightedAbbreviationEntries()
 
     private static func loadLexicon() -> [String: [String]] {
         let possibleUrls: [URL?] = [
@@ -1555,7 +1636,7 @@ public enum PinyinLexicon {
 
         var items: [(weight: UInt64, rankPenalty: Int, key: String, word: String)] = []
         items.reserveCapacity(65_000)
-        for (key, words) in commonPhrases {
+        for (key, words) in fallbackCommonPhrases {
             let coreWords = builtinCorePhrases[key]
             let placeWords = builtinPlacePhrases[key]
             for (idx, word) in words.enumerated() where (2...5).contains(word.count) {
@@ -1653,7 +1734,7 @@ enum PinyinContext {
                 variants = Array(variants.flatMap { base in choices.map { base + $0 } }.prefix(32))
             }
             for reading in variants {
-                for phrase in PinyinLexicon.commonPhrases[reading + code] ?? [] where phrase.hasPrefix(prefix) {
+                for phrase in PinyinLexicon.phrases(for: reading + code) ?? [] where phrase.hasPrefix(prefix) {
                     let rest = String(phrase.dropFirst(count))
                     if !rest.isEmpty, seen.insert(rest).inserted { result.append(rest) }
                 }
@@ -1689,13 +1770,12 @@ public final class PinyinEngine: Sendable {
         self.validPrefixes = prefixes
     }
     
-    /// Pre-warms lexicon in background so the first keystroke has zero I/O latency.
+    /// Pre-warms mmap stores and lightweight indexes in background so the first keystroke has zero I/O latency.
     public func preload() {
-        _ = PinyinLexicon.commonPhrases.count
+        CoreLexiconStore.shared.preload()
         _ = PinyinLexicon.syllablesChars.count
         _ = userLexicon.learnedEntryCount
         PinyinContext.preload()
-        _ = PinyinLexicon.weightedAbbreviationEntries.count
         domainLexicon.preload()
         LanguageModel.shared.preload()
         EnglishMixEngine.shared.preload()
@@ -2129,7 +2209,7 @@ public final class PinyinEngine: Sendable {
                         for w in userWords where w.count == span && seenW.insert(w).inserted {
                             words.append(w)
                         }
-                        if let common = PinyinLexicon.commonPhrases[key] {
+                        if let common = PinyinLexicon.phrases(for: key) {
                             for w in common.prefix(12) where w.count == span && seenW.insert(w).inserted {
                                 words.append(w)
                             }
@@ -2267,7 +2347,7 @@ public final class PinyinEngine: Sendable {
             guard !Self.rareStandaloneSyllables.contains(clean) else { return nil }
             return PinyinLexicon.sentenceSingleCharMap[clean] ?? PinyinLexicon.syllablesChars[clean]?.first
         }
-        if let phrase = PinyinLexicon.commonPhrases[clean]?.first {
+        if let phrase = PinyinLexicon.phrases(for: clean)?.first {
             return phrase
         }
         let tokens = segmentTokens(rawInput: clean)
@@ -2437,7 +2517,7 @@ public final class PinyinEngine: Sendable {
         let ctxSuffix = PinyinContext.suffix(precedingText)
         if !ctxSuffix.isEmpty {
             let validForReading: Set<String> = {
-                var set = Set(PinyinLexicon.commonPhrases[stripped] ?? [])
+                var set = Set(PinyinLexicon.phrases(for: stripped) ?? [])
                 if let chars = PinyinLexicon.syllablesChars[stripped] {
                     set.formUnion(chars)
                 }
@@ -2485,7 +2565,7 @@ public final class PinyinEngine: Sendable {
                     && PinyinLexicon.initialExpansions[stripped] == nil
                     && PinyinLexicon.syllablesChars[stripped] != nil
                 let isAbbreviation = PinyinLexicon.commonAbbreviations[stripped] != nil
-                let topChineseScore = PinyinLexicon.commonPhrases[stripped]?.first.map {
+                let topChineseScore = PinyinLexicon.phrases(for: stripped)?.first.map {
                     $0.count >= 2 ? lm.unigramScore(for: $0) : -800.0
                 } ?? -800.0
                 let isDominantChinese = isCoreChinese || isSingleSyllable || isAbbreviation || topChineseScore > -450.0
@@ -2499,7 +2579,7 @@ public final class PinyinEngine: Sendable {
         // 1. Exact syllable & 51 single/double-syllable collisions + direct phrase lexicon match
         var matchedDirectLexicon = false
         var matchedDirectDomainExact = false
-        let exactPhraseTop = PinyinLexicon.commonPhrases[stripped]?.first(where: { $0.count >= 2 })
+        let exactPhraseTop = PinyinLexicon.phrases(for: stripped)?.first(where: { $0.count >= 2 })
         let domainExactEntries: [DomainLexiconEntry] = enabledDomains.isEmpty
             ? []
             : domainLexicon.exactMatches(
@@ -2512,7 +2592,7 @@ public final class PinyinEngine: Sendable {
         if !hasExplicitApostrophe, PinyinLexicon.initialExpansions[stripped] == nil,
            let characters = PinyinLexicon.syllablesChars[stripped] {
             matchedDirectLexicon = true
-            var collisionPhrases = (PinyinLexicon.commonPhrases[stripped] ?? []).filter { $0.count >= 2 }
+            var collisionPhrases = (PinyinLexicon.phrases(for: stripped) ?? []).filter { $0.count >= 2 }
             var collisionSeen = Set(collisionPhrases)
             for entry in domainExactEntries where entry.word.count >= 2 && entry.tier <= 2 && collisionSeen.insert(entry.word).inserted {
                 collisionPhrases.append(entry.word)
@@ -2540,13 +2620,13 @@ public final class PinyinEngine: Sendable {
         }
 
         if hasExplicitApostrophe {
-            if let phrases = PinyinLexicon.commonPhrases[input], !phrases.isEmpty {
+            if let phrases = PinyinLexicon.phrases(for: input), !phrases.isEmpty {
                 matchedDirectLexicon = true
                 for word in phrases {
                     addCandidate(word: word)
                 }
             }
-            if let phrases = PinyinLexicon.commonPhrases[stripped], !phrases.isEmpty {
+            if let phrases = PinyinLexicon.phrases(for: stripped), !phrases.isEmpty {
                 matchedDirectLexicon = true
                 for word in phrases where word.count >= 2 {
                     addCandidate(word: word)
@@ -2556,7 +2636,7 @@ public final class PinyinEngine: Sendable {
                 }
             }
         } else {
-            if let phrases = PinyinLexicon.commonPhrases[stripped], !phrases.isEmpty {
+            if let phrases = PinyinLexicon.phrases(for: stripped), !phrases.isEmpty {
                 matchedDirectLexicon = true
                 // Keep everyday high-frequency phrases at the front, then interleave tier-1 domain matches so
                 // key China places / idioms / classical expressions stay visible on Page 1 without displacing #1.
@@ -2605,7 +2685,7 @@ public final class PinyinEngine: Sendable {
         let tokens = segmentTokens(rawInput: input)
         let joined = tokens.map(\.text).joined()
         let canonicalJoinedPinyin: String? = (!joined.isEmpty && joined != stripped) ? joined : nil
-        if !joined.isEmpty, let phrases = PinyinLexicon.commonPhrases[joined], !phrases.isEmpty {
+        if !joined.isEmpty, let phrases = PinyinLexicon.phrases(for: joined), !phrases.isEmpty {
             matchedDirectLexicon = true
             for word in phrases {
                 addCandidate(word: word, pinyin: canonicalJoinedPinyin)
@@ -2660,7 +2740,7 @@ public final class PinyinEngine: Sendable {
                 if let placePhrases = PinyinLexicon.builtinPlacePhrases[fixedKey] {
                     for word in placePhrases { emitTypo(word) }
                 }
-                if let phrases = PinyinLexicon.commonPhrases[fixedKey] {
+                if let phrases = PinyinLexicon.phrases(for: fixedKey) {
                     for word in phrases.prefix(6) { emitTypo(word) }
                 }
                 if PinyinLexicon.initialExpansions[fixedKey] == nil,
@@ -2701,7 +2781,7 @@ public final class PinyinEngine: Sendable {
                 }
                 for expanded in expandedList {
                     let candidateKey = prefixJoined + expanded
-                    if let phrases = PinyinLexicon.commonPhrases[candidateKey] {
+                    if let phrases = PinyinLexicon.phrases(for: candidateKey) {
                         for word in phrases.prefix(3) {
                             addCandidate(word: word)
                         }
@@ -2739,7 +2819,7 @@ public final class PinyinEngine: Sendable {
                 let prefixJoined = tokens.dropLast().map(\.text).joined()
                 for expanded in expandPrefix(lastTok.text).prefix(8) where expanded != lastTok.text {
                     let key = prefixJoined + expanded
-                    if let top = PinyinLexicon.commonPhrases[key]?.first {
+                    if let top = PinyinLexicon.phrases(for: key)?.first {
                         considerCompletion(top)
                     }
                 }
@@ -2749,7 +2829,7 @@ public final class PinyinEngine: Sendable {
                         let prefix2 = tokens.dropLast(2).map(\.text).joined()
                         for expanded in expandPrefix(tail2).prefix(6) where expanded != tail2 {
                             let key = prefix2 + expanded
-                            if let top = PinyinLexicon.commonPhrases[key]?.first {
+                            if let top = PinyinLexicon.phrases(for: key)?.first {
                                 considerCompletion(top)
                             }
                         }
@@ -2757,7 +2837,7 @@ public final class PinyinEngine: Sendable {
                 }
                 if tokens.count <= 5 {
                     let acronym = tokens.map { String($0.text.prefix(1)) }.joined()
-                    if let entries = PinyinLexicon.weightedAbbreviationEntries[acronym] {
+                    if let entries = PinyinLexicon.weightedAbbreviationEntries(for: acronym) {
                         for entry in entries where entry.syllables.count == tokens.count {
                             let prefixMatch = zip(entry.syllables.dropLast(), tokens.dropLast()).allSatisfy {
                                 Self.syllable($0, matches: $1)
@@ -2790,7 +2870,7 @@ public final class PinyinEngine: Sendable {
                     guard tokens.contains(where: { !$0.isComplete }) else { return }
                     let acronym = tokens.map { String($0.text.prefix(1)) }.joined()
                     var mixedSeen = Set<String>()
-                    if let entries = PinyinLexicon.weightedAbbreviationEntries[acronym] {
+                    if let entries = PinyinLexicon.weightedAbbreviationEntries(for: acronym) {
                         for entry in entries where entry.syllables.count == tokens.count && Self.syllables(entry.syllables, match: tokens) {
                             if mixedSeen.insert(entry.word).inserted {
                                 addCandidate(word: entry.word)
@@ -2808,11 +2888,11 @@ public final class PinyinEngine: Sendable {
                 }
                 if tokens.count < stripped.count {
                     addMixedMatches()
-                    if isPureInitialInput, let words = PinyinLexicon.weightedAbbreviations[stripped] {
+                    if isPureInitialInput, let words = PinyinLexicon.weightedAbbreviations(for: stripped) {
                         for word in words { addCandidate(word: word) }
                     }
                 } else {
-                    if isPureInitialInput, let words = PinyinLexicon.weightedAbbreviations[stripped] {
+                    if isPureInitialInput, let words = PinyinLexicon.weightedAbbreviations(for: stripped) {
                         for word in words { addCandidate(word: word) }
                     }
                     addMixedMatches()
@@ -2860,7 +2940,7 @@ public final class PinyinEngine: Sendable {
                     for f1 in [s1] + fuzzySyllableVariants(s1).prefix(2) {
                         for f2 in [s2] + fuzzySyllableVariants(s2).prefix(2) {
                             let fKey = f1 + f2
-                            if fKey != joined, let phrases = PinyinLexicon.commonPhrases[fKey] {
+                            if fKey != joined, let phrases = PinyinLexicon.phrases(for: fKey) {
                                 for w in phrases.prefix(3) {
                                     addCandidate(word: w)
                                 }
@@ -2890,7 +2970,7 @@ public final class PinyinEngine: Sendable {
                     for w in userLexicon.preferredWords(for: prefixKey).prefix(2) {
                         addCandidate(word: w, consumedLength: consumedLen)
                     }
-                    if let prefixPhrases = PinyinLexicon.commonPhrases[prefixKey] {
+                    if let prefixPhrases = PinyinLexicon.phrases(for: prefixKey) {
                         for w in prefixPhrases.prefix(2) {
                             addCandidate(word: w, consumedLength: consumedLen)
                         }
@@ -2993,7 +3073,7 @@ public final class PinyinEngine: Sendable {
                         addCandidate(word: word)
                     }
                 }
-                if let phrases = PinyinLexicon.commonPhrases[fKey] {
+                if let phrases = PinyinLexicon.phrases(for: fKey) {
                     for word in phrases {
                         addCandidate(word: word)
                     }
