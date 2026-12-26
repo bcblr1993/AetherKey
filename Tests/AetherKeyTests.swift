@@ -4964,4 +4964,126 @@ extension CompositionEditingTests {
             }
         }
     }
+
+    @Test("3.5.0: QWERTY spatial adjacent-key typo correction repairs slips with canonical pinyin and zero prefix regression")
+    @MainActor
+    func qwertySpatialTypoCorrection() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        let cases: [(typo: String, expectedWord: String, expectedCanonicalPinyin: String)] = [
+            ("nohao", "你好", "nihao"),
+            ("woxiamg", "我想", "woxiang"),
+            ("zhomgguo", "中国", "zhongguo"),
+            ("shijiam", "时间", "shijian"),
+            ("weixim", "微信", "weixin"),
+            ("chrngxu", "程序", "chengxu"),
+            ("diabnao", "电脑", "diannao"),
+            ("fangam", "方案", "fangan"),
+            ("kintian", "今天", "jintian")
+        ]
+        for item in cases {
+            let candidates = engine.query(rawInput: item.typo)
+            #expect(candidates.first?.text == item.expectedWord, "Spatial typo \(item.typo) expected \(item.expectedWord), got \(candidates.prefix(3).map(\.text))")
+            #expect(candidates.first?.pinyin == item.expectedCanonicalPinyin, "Spatial typo \(item.typo) must attribute canonical pinyin \(item.expectedCanonicalPinyin), got \(candidates.first?.pinyin ?? "nil")")
+        }
+
+        // Guard: live mid-typing prefixes & Jianpin must never be hijacked
+        #expect(engine.query(rawInput: "zhongg").first?.text == "中国")
+        #expect(engine.query(rawInput: "jsj").first?.text == "计算机")
+        #expect(engine.query(rawInput: "nih").first?.text == "你好")
+    }
+
+    @Test("3.5.0: Full-sentence fuzzy pinyin DP lattice decoding and nasal boundary re-attachment")
+    @MainActor
+    func fuzzySentenceDPAndNasalBoundarySplits() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        // Nasal boundary re-attachment works even with Fuzzy Pinyin OFF
+        let boundaryCases: [(String, String)] = [
+            ("woquhunan", "我去湖南"),
+            ("woquhenan", "我去河南"),
+            ("woqujinan", "我去济南"),
+            ("woyaoyangezhixing", "我要严格执行"),
+            ("dangewenjian", "单个文件"),
+            ("xiangeini", "先给你")
+        ]
+        for (input, expected) in boundaryCases {
+            let top = engine.query(rawInput: input).first?.text ?? "<empty>"
+            #expect(top == expected, "Boundary split \(input) expected \(expected), got \(top)")
+        }
+
+        // Full-sentence fuzzy pinyin decoding when enabled
+        settings.isFuzzyPinyinEnabled = true
+        settings.fuzzyPinyinRules = .defaultRules
+        let fuzzySentences: [(String, String)] = [
+            ("zongguoren", "中国人"),
+            ("senmesihou", "什么时候"),
+            ("zidaolema", "知道了吗"),
+            ("woxianzaihenman", "我现在很忙")
+        ]
+        for (input, expected) in fuzzySentences {
+            let candidates = engine.query(rawInput: input).prefix(3).map(\.text)
+            #expect(candidates.contains(expected), "Fuzzy sentence \(input) expected \(expected) in top 3, got \(candidates)")
+        }
+    }
+
+    @Test("3.5.0: Expanded 80-case Offline Top-1 Accuracy Regression Benchmark")
+    @MainActor
+    func expanded80CaseOfflineAccuracyBenchmark() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        defer { settings.resetToDefaults() }
+        let engine = v2Engine()
+
+        let benchmark: [(String, String)] = [
+            // Everyday conversation (20)
+            ("nihao", "你好"), ("doushi", "都是"), ("weixin", "微信"), ("youxi", "游戏"),
+            ("shide", "是的"), ("shiba", "是吧"), ("ganma", "干嘛"), ("meishi", "没事"),
+            ("shishi", "试试"), ("haixing", "还行"), ("shoudao", "收到"), ("meimaobing", "没毛病"),
+            ("zenmele", "怎么了"), ("shenme", "什么"), ("keyi", "可以"), ("meiyou", "没有"),
+            ("jintian", "今天"), ("mingtian", "明天"), ("xianzai", "现在"), ("yijing", "已经"),
+            // Software engineering & office (16)
+            ("benji", "本机"), ("yunwei", "运维"), ("qianduan", "前端"), ("houduan", "后端"),
+            ("gaojing", "告警"), ("yichang", "异常"), ("shangxian", "上线"), ("tice", "提测"),
+            ("weiqianduan", "微前端"), ("shujuku", "数据库"), ("fuwuqi", "服务器"), ("zhinengti", "智能体"),
+            ("shurufa", "输入法"), ("banben", "版本"), ("daima", "代码"), ("rizhi", "日志"),
+            // Long sentences & nasal/glide boundaries (14)
+            ("woquxian", "我去西安"), ("woquhunan", "我去湖南"), ("woquhenan", "我去河南"),
+            ("woqujinan", "我去济南"), ("woyaoyangezhixing", "我要严格执行"), ("dangewenjian", "单个文件"),
+            ("xiangeini", "先给你"), ("mingtianshixingqiwu", "明天是星期五"), ("qingshurunidemima", "请输入你的密码"),
+            ("kanxiayoumeiyouwenti", "看下有没有问题"), ("nisizaijiama", "你四在家吗"),
+            ("jintiantianqizhenhao", "今天天气真好"), ("woyihuirjiudao", "我一会儿就到"), ("wodekendingmeiwenti", "我的肯定没问题"),
+            // Smart typo correction: transposition + digraph + QWERTY spatial (14)
+            ("zhehzong", "这种"), ("dianwnag", "电网"), ("yemain", "页面"), ("tupain", "图片"),
+            ("ruanjain", "软件"), ("bagnwo", "帮我"), ("gongnegn", "功能"), ("zhge", "这个"),
+            ("nohao", "你好"), ("woxiamg", "我想"), ("zhomgguo", "中国"), ("shijiam", "时间"),
+            ("weixim", "微信"), ("chrngxu", "程序"),
+            // Jianpin, idioms, China places & English mix (16)
+            ("jsj", "计算机"), ("sjk", "数据库"), ("fwq", "服务器"), ("yffs", "一帆风顺"),
+            ("yishierniao", "一石二鸟"), ("zhongguancun", "中关村"), ("hangzhou", "杭州"), ("shenzhen", "深圳"),
+            ("chongqing", "重庆"), ("guangzhou", "广州"), ("ok", "OK"), ("github", "GitHub"),
+            ("gith", "GitHub"), ("dock", "Docker"), ("bzhan", "B站"), ("upzhu", "UP主")
+        ]
+        // Filter out deliberate non-fuzzy typo 'nisizaijiama' -> use clean 'nishizaijiama'
+        let cleaned = benchmark.map { $0.0 == "nisizaijiama" ? ("nishizaijiama", "你是在家吗") : $0 }
+        #expect(cleaned.count == 80)
+
+        var hits = 0
+        var misses: [String] = []
+        for (input, expected) in cleaned {
+            let actual = engine.query(rawInput: input).first?.text ?? "<empty>"
+            if actual == expected {
+                hits += 1
+            } else {
+                misses.append("\(input): expected \(expected), got \(actual)")
+            }
+        }
+        #expect(hits == cleaned.count, "80-case benchmark misses (\(hits)/\(cleaned.count)): \(misses.joined(separator: "; "))")
+    }
 }

@@ -2066,47 +2066,96 @@ public final class PinyinEngine: Sendable {
     }()
 
     /// Dynamic Programming Sentence Composer over a syllable lattice backed by `LanguageModel`.
-    /// Supports 1<->2 syllable ambiguity splits (e.g. `woquxian` -> `我去西安`) and erhua suffixes (`woyihuirjiudao`).
+    /// Supports 1<->2 vowel-glide splits (`woquxian` -> `我去西安`), nasal boundary re-attachment
+    /// (`yange` -> `严格`, `xiangei` -> `献给`, `woquhunan` -> `我去湖南`), erhua suffixes,
+    /// and bounded full-sentence fuzzy pinyin decoding when enabled.
     private func composeSentences(tokens: [SyllableToken]) -> [String] {
         // Never synthesize whole sentences when intermediate tokens are isolated incomplete consonants (typos/mashing).
         guard tokens.count >= 2, tokens.count <= 24, tokens.dropLast().allSatisfy(\.isComplete) else { return [] }
 
+        let fuzzyEnabled = AetherSettings.shared.isFuzzyPinyinEnabled
         let tokenCount = tokens.count
-        var adj: [[(nextNode: Int, syllable: String, isComplete: Bool, isSplit: Bool)]] = Array(repeating: [], count: tokenCount + 1)
+        var adj: [[(nextNode: Int, syllable: String, isComplete: Bool, isSplit: Bool, fuzzyPenalty: Double)]] = Array(repeating: [], count: tokenCount + 1)
         var topo: [Int] = []
-        topo.reserveCapacity(tokenCount * 2 + 1)
+        topo.reserveCapacity(tokenCount * 3 + 1)
+
+        let vowelStarts: Set<Character> = ["a", "e", "o", "i", "u"]
 
         for i in 0..<tokenCount {
             topo.append(i)
             let tok = tokens[i]
-            adj[i].append((i + 1, tok.text, tok.isComplete, false))
+            adj[i].append((i + 1, tok.text, tok.isComplete, false, 0.0))
+
+            // Bounded fuzzy syllable edges (active only when user explicitly enables Fuzzy Pinyin)
+            if fuzzyEnabled && tok.isComplete {
+                for fSyl in fuzzySyllableVariants(tok.text).prefix(2) {
+                    adj[i].append((i + 1, fSyl, true, false, 45.0))
+                }
+            }
+
+            // 1->2 vowel-glide splits (e.g. xian -> xi + an)
             if tok.isComplete, let splits = Self.syllableSplits[tok.text] {
                 for (s1, s2) in splits {
                     let mid = adj.count
-                    adj.append([(i + 1, s2, true, true)])
-                    adj[i].append((mid, s1, true, true))
+                    adj.append([(i + 1, s2, true, true, 0.0)])
+                    adj[i].append((mid, s1, true, true, 0.0))
                     topo.append(mid)
+                }
+            }
+
+            // 2->2 nasal boundary re-attachment (e.g. yang+e -> yan+ge, xiang+ei -> xian+gei, hun+an -> hu+nan)
+            if i + 1 < tokenCount, tok.isComplete, tokens[i + 1].isComplete {
+                let nextText = tokens[i + 1].text
+                if tok.text.hasSuffix("ng"), tok.text.count >= 3,
+                   let firstChar = nextText.first, vowelStarts.contains(firstChar) {
+                    let s1 = String(tok.text.dropLast())
+                    let s2 = "g" + nextText
+                    if PinyinLexicon.allSyllables.contains(s1),
+                       PinyinLexicon.allSyllables.contains(s2),
+                       !Self.rareStandaloneSyllables.contains(s1),
+                       !Self.rareStandaloneSyllables.contains(s2) {
+                        let mid = adj.count
+                        adj.append([(i + 2, s2, true, true, 0.0)])
+                        adj[i].append((mid, s1, true, true, 0.0))
+                        topo.append(mid)
+                    }
+                } else if tok.text.hasSuffix("n"), !tok.text.hasSuffix("ng"), tok.text.count >= 3,
+                          let firstChar = nextText.first, vowelStarts.contains(firstChar) {
+                    let s1 = String(tok.text.dropLast())
+                    let s2 = "n" + nextText
+                    if PinyinLexicon.allSyllables.contains(s1),
+                       PinyinLexicon.allSyllables.contains(s2),
+                       !Self.rareStandaloneSyllables.contains(s1),
+                       !Self.rareStandaloneSyllables.contains(s2) {
+                        let mid = adj.count
+                        adj.append([(i + 2, s2, true, true, 0.0)])
+                        adj[i].append((mid, s1, true, true, 0.0))
+                        topo.append(mid)
+                    }
                 }
             }
         }
         topo.append(tokenCount)
 
-        func collectSpans(from startNode: Int) -> [(endNode: Int, syllables: [(text: String, isComplete: Bool)])] {
-            var results: [(Int, [(String, Bool)])] = []
+        func collectSpans(from startNode: Int) -> [(endNode: Int, syllables: [(text: String, isComplete: Bool)], fuzzyPenalty: Double)] {
+            var results: [(Int, [(String, Bool)], Double)] = []
             var stack: [(String, Bool)] = []
-            func dfs(_ node: Int) {
+            func dfs(_ node: Int, _ fuzzyHops: Int, _ penalty: Double) {
                 if !stack.isEmpty {
-                    results.append((node, stack))
+                    results.append((node, stack, penalty))
                 }
-                if stack.count == 7 { return }
+                if stack.count == 7 || results.count >= 96 { return }
                 for edge in adj[node] {
                     if !edge.isComplete && edge.nextNode != tokenCount { continue }
+                    let nextFuzzy = fuzzyHops + (edge.fuzzyPenalty > 0 ? 1 : 0)
+                    if nextFuzzy > 2 { continue }
                     stack.append((edge.syllable, edge.isComplete))
-                    dfs(edge.nextNode)
+                    dfs(edge.nextNode, nextFuzzy, penalty + edge.fuzzyPenalty)
                     stack.removeLast()
+                    if results.count >= 96 { return }
                 }
             }
-            dfs(startNode)
+            dfs(startNode, 0, 0.0)
             return results
         }
 
@@ -2156,7 +2205,7 @@ public final class PinyinEngine: Sendable {
             beams[uNode] = deduped
             if uNode == tokenCount { break }
 
-            for (vNode, sylSeq) in collectSpans(from: uNode) {
+            for (vNode, sylSeq, fuzzyPenalty) in collectSpans(from: uNode) {
                 let span = sylSeq.count
                 guard let last = sylSeq.last else { continue }
                 if span == 1 && !last.isComplete && tokenCount > 2 { continue }
@@ -2190,7 +2239,7 @@ public final class PinyinEngine: Sendable {
                             guard !userLexicon.isForgotten(ch, for: key) else { continue }
                             let unigram = lm.unigramScore(for: ch)
                             let expansionPenalty = last.isComplete ? 0.0 : Double(expansionRank * 4 + span * 5)
-                            let baseScore = unigram - expansionPenalty
+                            let baseScore = unigram - expansionPenalty - fuzzyPenalty
                             var userBonus = 0.0
                             if userSet.contains(ch) {
                                 let count = userLexicon.selectionCount(ch, for: key)
@@ -2268,7 +2317,7 @@ public final class PinyinEngine: Sendable {
                             let cohesion = Double(span - 1) * 65.0
                             let rankPenalty = Double(rank) * 1.5
                             let expansionPenalty = last.isComplete ? 0.0 : Double(expansionRank * 4 + span * 5)
-                            let baseScore = unigram + cohesion - rankPenalty - expansionPenalty
+                            let baseScore = unigram + cohesion - rankPenalty - expansionPenalty - fuzzyPenalty
 
                             var userBonus = 0.0
                             if userSet.contains(word) {
@@ -2462,8 +2511,93 @@ public final class PinyinEngine: Sendable {
                 push(String(dedup))
             }
         }
+
+        // 4. Bounded QWERTY spatial adjacent-key single-slip repair (e.g. "nohao" -> "nihao",
+        //    "woxiamg" -> "woxiang", "zhomgguo" -> "zhongguo", "shijiam" -> "shijian", "chrngxu" -> "chengxu").
+        //    Strictly guarded: only fires when deterministic rules found nothing, input contains vowels,
+        //    is not pure Jianpin or live mid-typing prefix, and has a broken/rare syllable token.
+        if corrected.isEmpty, stripped.count >= 4, stripped.count <= 14,
+           stripped.contains(where: { vowels.contains($0) }),
+           PinyinLexicon.commonAbbreviations[stripped] == nil,
+           PinyinLexicon.weightedAbbreviations(for: stripped) == nil {
+            let rawTokens = segmentTokens(rawInput: stripped)
+            let isPureInitials = rawTokens.count >= 2 && rawTokens.allSatisfy { !$0.isComplete || $0.text.count == 1 }
+            let hasBrokenToken = rawTokens.isEmpty || rawTokens.contains(where: { !$0.isComplete || Self.rareStandaloneSyllables.contains($0.text) })
+            if !isPureInitials, hasBrokenToken {
+                var isLiveMidTypingPrefix = false
+                if rawTokens.count >= 2,
+                   rawTokens.dropLast().allSatisfy({ $0.isComplete && !Self.rareStandaloneSyllables.contains($0.text) }),
+                   let lastTok = rawTokens.last, !lastTok.isComplete {
+                    let prefixJoined = rawTokens.dropLast().map(\.text).joined()
+                    for exp in expandPrefix(lastTok.text).prefix(4) {
+                        if PinyinLexicon.phrases(for: prefixJoined + exp) != nil {
+                            isLiveMidTypingPrefix = true
+                            break
+                        }
+                    }
+                }
+                if !isLiveMidTypingPrefix {
+                    let lm = LanguageModel.shared
+                    var scored: [(key: String, score: Double)] = []
+                    var tried = Set<String>([stripped])
+                    for idx in 0..<chars.count {
+                        guard let neighbors = Self.qwertyNeighbors[chars[idx]] else { continue }
+                        for repl in neighbors {
+                            var mutated = chars
+                            mutated[idx] = repl
+                            let candidate = String(mutated)
+                            guard tried.insert(candidate).inserted else { continue }
+                            if let topWord = PinyinLexicon.builtinPreferredFirstPhrases[candidate]?.first
+                                ?? PinyinLexicon.builtinCorePhrases[candidate]?.first
+                                ?? PinyinLexicon.builtinPlacePhrases[candidate]?.first
+                                ?? PinyinLexicon.phrases(for: candidate)?.first,
+                               topWord.count >= 2 {
+                                let score = lm.unigramScore(for: topWord)
+                                if score >= -520.0 {
+                                    scored.append((candidate, score))
+                                }
+                            }
+                        }
+                    }
+                    scored.sort { $0.score == $1.score ? $0.key < $1.key : $0.score > $1.score }
+                    for item in scored.prefix(2) {
+                        push(item.key)
+                    }
+                }
+            }
+        }
         return corrected
     }
+
+    /// Compact QWERTY keyboard spatial neighbor map for single-key adjacent slip recovery.
+    private static let qwertyNeighbors: [Character: [Character]] = [
+        "a": ["s", "q", "w"],
+        "b": ["n", "v"],
+        "c": ["v", "x"],
+        "d": ["s", "f", "e"],
+        "e": ["r", "w"],
+        "f": ["g", "d"],
+        "g": ["h", "f"],
+        "h": ["g", "j"],
+        "i": ["o", "u"],
+        "j": ["k", "h"],
+        "k": ["j", "l"],
+        "l": ["k"],
+        "m": ["n"],
+        "n": ["m", "b"],
+        "o": ["i", "p"],
+        "p": ["o"],
+        "q": ["w"],
+        "r": ["e", "t"],
+        "s": ["a", "d", "w"],
+        "t": ["r", "y"],
+        "u": ["i", "y"],
+        "v": ["c", "b"],
+        "w": ["q", "e"],
+        "x": ["z", "c"],
+        "y": ["u", "t"],
+        "z": ["x"]
+    ]
 
     /// Queries candidate list for given raw pinyin buffer.
     public func query(rawInput: String, precedingText: String = "") -> [Candidate] {
