@@ -5086,4 +5086,29 @@ extension CompositionEditingTests {
         }
         #expect(hits == cleaned.count, "80-case benchmark misses (\(hits)/\(cleaned.count)): \(misses.joined(separator: "; "))")
     }
+
+    @Test("3.6.0: Privacy-safe diagnostics summary and degenerate virtual-monitor panel clamping")
+    @MainActor
+    func diagnosticsSummaryAndVirtualMonitorClamping() {
+        let summary = AetherDiagnostics.generateSummary()
+        #expect(summary.contains("AetherKey 隐私安全诊断摘要"))
+        #expect(summary.contains("CoreLexiconSQLite: ready"))
+        #expect(summary.contains("UserLexiconCounts:"))
+        #expect(summary.contains("SecureEventInputActive:"))
+        #expect(!summary.contains("/Users/"), "Diagnostics must never leak user home directory paths")
+
+        // Negative-origin secondary display & tiny virtual remote monitor clamping
+        var placement = CandidatePanelPlacement()
+        let negativeScreen = NSRect(x: -1440, y: 0, width: 1440, height: 900)
+        let frame1 = placement.frame(caret: NSRect(x: -1438, y: 400, width: 2, height: 20), size: NSSize(width: 420, height: 72), screen: negativeScreen)
+        #expect(frame1.minX >= negativeScreen.minX + 8)
+        #expect(frame1.maxX <= negativeScreen.maxX - 8)
+
+        placement.reset()
+        let tinyVirtualScreen = NSRect(x: 0, y: 0, width: 240, height: 120)
+        let frame2 = placement.frame(caret: NSRect(x: 200, y: 10, width: 2, height: 18), size: NSSize(width: 420, height: 200), screen: tinyVirtualScreen)
+        #expect(frame2.origin.x.isFinite && frame2.origin.y.isFinite)
+        #expect(frame2.width <= tinyVirtualScreen.width)
+        #expect(frame2.height <= tinyVirtualScreen.height)
+    }
 }

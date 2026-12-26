@@ -158,9 +158,13 @@ struct CandidatePanelPlacement {
             isAbove = spaceBelow < reservedHeight && spaceAbove > spaceBelow
         }
         let y = isAbove == true ? anchorCaret.maxY + gap : anchorCaret.minY - height - gap
+        let minX = screen.minX + margin
+        let maxX = max(minX, screen.maxX - width - margin)
+        let minY = screen.minY + margin
+        let maxY = max(minY, screen.maxY - height - margin)
         return NSRect(
-            x: min(max(anchorCaret.minX, screen.minX + margin), screen.maxX - width - margin),
-            y: min(max(y, screen.minY + margin), screen.maxY - height - margin),
+            x: min(max(anchorCaret.minX, minX), maxX),
+            y: min(max(y, minY), maxY),
             width: width, height: height
         )
     }

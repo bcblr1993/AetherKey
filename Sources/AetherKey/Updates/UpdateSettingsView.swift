@@ -7,6 +7,7 @@ public struct UpdateSettingsView: View {
     @ObservedObject private var login = LoginItemController.shared
     @State private var isRefreshingInputMenu = false
     @State private var inputMenuMessage = ""
+    @State private var diagnosticsCopied = false
     private var status: String {
         switch updater.state {
         case .notChecked: "随时检查，保持最新"
@@ -93,6 +94,22 @@ public struct UpdateSettingsView: View {
                     }
                     .controlSize(.small)
                     .disabled(isRefreshingInputMenu)
+                }
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("本机诊断摘要（隐私安全）").font(.system(size: 13, weight: .medium))
+                        Text(diagnosticsCopied ? "已拷贝诊断摘要到剪贴板（仅含版本、词库状态与屏幕参数，绝不含任何输入文本）。" : "远程桌面或多屏排障时，可一键拷贝不含任何个人输入内容的运行环境摘要。")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(diagnosticsCopied ? "已拷贝" : "拷贝诊断摘要") {
+                        let summary = AetherDiagnostics.generateSummary()
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(summary, forType: .string)
+                        diagnosticsCopied = true
+                    }
+                    .controlSize(.small)
                 }
             }.padding(20)
           }

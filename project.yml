@@ -6,8 +6,8 @@ options:
 settings:
   MACOSX_DEPLOYMENT_TARGET: "14.0"
   SWIFT_VERSION: "6.0"
-  MARKETING_VERSION: "3.5.0"
-  CURRENT_PROJECT_VERSION: "2026122602"
+  MARKETING_VERSION: "3.6.0"
+  CURRENT_PROJECT_VERSION: "2026122603"
   ARCHS: "arm64"
 packages:
   Sparkle:
@@ -73,14 +73,9 @@ targets:
     platform: macOS
     sources:
       - path: Sources/AetherSetup
-      - path: Sources/AetherKey/Model
-      - path: Sources/AetherKey/Engine
-      - path: Sources/AetherKey/UI
-        excludes: [PreferencesView.swift]
+      - path: Sources/AetherKey/Engine/InputMethodRegistrar.swift
     settings:
       PRODUCT_BUNDLE_IDENTIFIER: com.aethernative.inputmethod.AetherSetup
       GENERATE_INFOPLIST_FILE: "YES"
       CODE_SIGN_IDENTITY: "-"
       CODE_SIGNING_REQUIRED: "NO"
-    dependencies:
-      - sdk: libsqlite3.tbd
