@@ -20,7 +20,9 @@ public final class WubiEngine: @unchecked Sendable {
 
     init(userLexicon: UserLexicon = .shared, tableURL: URL? = nil) {
         self.userLexicon = userLexicon
-        let url = tableURL ?? Bundle.main.url(forResource: "wubi86.dict", withExtension: "yaml", subdirectory: "Wubi86")
+        let url = tableURL
+            ?? Bundle.main.url(forResource: "wubi86.dict", withExtension: "yaml", subdirectory: "Wubi86")
+            ?? Bundle(for: WubiEngine.self).url(forResource: "wubi86.dict", withExtension: "yaml", subdirectory: "Wubi86")
         guard let url, let source = try? String(contentsOf: url, encoding: .utf8) else { return }
         var rows: [Entry] = []
         var inTable = false
@@ -104,7 +106,7 @@ public final class WubiEngine: @unchecked Sendable {
             let pinyin = String(raw.dropFirst())
             if !pinyin.isEmpty {
                 for candidate in PinyinEngine.shared.query(rawInput: pinyin)
-                    where candidate.comment != "英" && !candidate.isEmoji &&
+                    where candidate.comment != "英" && !candidate.isEmoji && !candidate.isVMode &&
                           (candidate.consumedInputLength == 0 || candidate.consumedInputLength == pinyin.count) {
                     if let code = code(for: candidate.text) { append(candidate.text, comment: code) }
                 }

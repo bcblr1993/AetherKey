@@ -223,7 +223,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             dictionaryTitle = "\(count) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)"
         }
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.7.0") · \(dictionaryTitle)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.8.0") · \(dictionaryTitle)",
             action: nil,
             keyEquivalent: ""
         )
@@ -1263,7 +1263,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         guard let firstChar = characters.first else { return .unhandled }
 
         let isVModeMath = (isCalculatorComposition || (buffer == "v" && compositionScheme != .wubi86))
-            && !VModeCalculator.isMacroKeywordMode(buffer)
+            && !VModeCalculator.isReadyForDigitSelection(buffer, digit: firstChar)
 
         // Numeric selection keys 1 - 9
         if firstChar.isNumber, let digit = firstChar.wholeNumberValue, (1...9).contains(digit) {

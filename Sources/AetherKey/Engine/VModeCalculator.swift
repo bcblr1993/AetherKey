@@ -63,6 +63,17 @@ public final class VModeCalculator: Sendable {
         return buffer.dropFirst().allSatisfy { $0.isASCII && $0.isLetter }
     }
 
+    /// Returns true when pressing `digit` (`1...9`) in V-Mode should select a candidate rather than
+    /// append to the expression (true for keyword macros like `vdate` and completed unit conversions
+    /// like `v100kg`, while keeping `v100m` + `2` -> `v100m2` and math expressions working).
+    public static func isReadyForDigitSelection(_ buffer: String, digit: Character) -> Bool {
+        if isMacroKeywordMode(buffer) { return true }
+        guard buffer.hasPrefix("v"), buffer.count > 2 else { return false }
+        let expr = String(buffer.dropFirst())
+        guard parseUnitExpression(expr) != nil else { return false }
+        return parseUnitExpression(expr + String(digit)) == nil
+    }
+
     /// Inline real-time date/time/weekday/timestamp candidates surfaced directly for everyday pinyin queries
     /// (`riqi`/`rq`, `shijian`/`sj`, `xingqi`/`xq`, `jintian`, `mingtian`, `zuotian`, `jinnian`, `shijianchuo`/`sjc`)
     /// without requiring the `v` prefix.
@@ -184,7 +195,13 @@ public final class VModeCalculator: Sendable {
             results.append(contentsOf: Self.symbolCandidates(Self.commonSymbols))
         }
 
-        // 2. Mathematical expression evaluation (safe recursive descent parser, never throws ObjC NSException)
+        // 2. Offline practical unit conversions (e.g. v100km, v37c, v10kg, v10gb, v100m2)
+        let unitResults = evaluateUnitConversion(expression)
+        if !unitResults.isEmpty {
+            results.append(contentsOf: unitResults)
+        }
+
+        // 3. Mathematical expression evaluation (safe recursive descent parser, never throws ObjC NSException)
         if let mathResult = evaluateMath(expression) {
             results.append(Candidate(text: mathResult, comment: "= 计算结果", isVMode: true))
             results.append(Candidate(text: "\(expression)=\(mathResult)", comment: "完整算式", isVMode: true))
@@ -242,9 +259,181 @@ public final class VModeCalculator: Sendable {
         }
     }
     
+    private static func formatCompactNumber(_ value: Double, maxDecimals: Int = 2) -> String {
+        guard value.isFinite, !value.isNaN else { return "" }
+        let absVal = abs(value)
+        if absVal >= 1e15 { return String(format: "%.3g", value) }
+        if abs(value.rounded() - value) < 1e-9, absVal < Double(Int64.max) {
+            return String(Int64(value.rounded()))
+        }
+        let decimals = (absVal > 0 && absVal < 0.05) ? max(maxDecimals, 4) : maxDecimals
+        let formatted = String(format: "%.\(decimals)f", value)
+        return formatted.replacingOccurrences(of: "\\.?0+$", with: "", options: .regularExpression)
+    }
+
+    private static let supportedUnits: Set<String> = [
+        "c", "f",
+        "km", "mi", "cm", "m", "ft", "in", "inch",
+        "kg", "lb", "g", "jin",
+        "tb", "gb", "mb", "kb",
+        "kmh", "mph",
+        "m2", "sqm", "ft2"
+    ]
+
+    private static func parseUnitExpression(_ expr: String) -> (value: Double, unit: String)? {
+        let trimmed = expr.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.count >= 2, trimmed.count <= 32 else { return nil }
+        let chars = Array(trimmed)
+        var idx = 0
+        if chars[idx] == "-" || chars[idx] == "+" { idx += 1 }
+        let numStart = idx
+        var hasDot = false
+        while idx < chars.count {
+            if chars[idx].isASCII && chars[idx].isNumber {
+                idx += 1
+            } else if chars[idx] == "." && !hasDot {
+                hasDot = true
+                idx += 1
+            } else {
+                break
+            }
+        }
+        guard idx > numStart, idx < chars.count else { return nil }
+        let numStr = String(chars[0..<idx])
+        let unit = String(chars[idx..<chars.count])
+        guard supportedUnits.contains(unit), let value = Double(numStr), value.isFinite else { return nil }
+        return (value, unit)
+    }
+
+    /// Evaluates offline unit conversions for temperature, length, weight, data size, speed, and area.
+    private func evaluateUnitConversion(_ expr: String) -> [Candidate] {
+        guard let (value, unit) = Self.parseUnitExpression(expr) else { return [] }
+        let fmt = Self.formatCompactNumber
+        switch unit {
+        case "c":
+            let f = value * 9.0 / 5.0 + 32.0
+            let k = value + 273.15
+            return [
+                Candidate(text: "\(fmt(f, 2)) °F", comment: "摄氏→华氏", isVMode: true),
+                Candidate(text: "\(fmt(k, 2)) K", comment: "摄氏→开尔文", isVMode: true)
+            ]
+        case "f":
+            let c = (value - 32.0) * 5.0 / 9.0
+            return [
+                Candidate(text: "\(fmt(c, 2)) °C", comment: "华氏→摄氏", isVMode: true)
+            ]
+        case "km":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 0.621371, 2)) mi", comment: "公里→英里", isVMode: true),
+                Candidate(text: "\(fmt(value * 1000.0, 2)) m", comment: "公里→米", isVMode: true)
+            ]
+        case "mi":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 1.609344, 2)) km", comment: "英里→公里", isVMode: true)
+            ]
+        case "cm":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value / 100.0, 2)) m", comment: "厘米→米", isVMode: true),
+                Candidate(text: "\(fmt(value / 2.54, 2)) in", comment: "厘米→英寸", isVMode: true),
+                Candidate(text: "\(fmt(value / 30.48, 2)) ft", comment: "厘米→英尺", isVMode: true)
+            ]
+        case "m":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 3.28084, 2)) ft", comment: "米→英尺", isVMode: true),
+                Candidate(text: "\(fmt(value * 100.0, 2)) cm", comment: "米→厘米", isVMode: true)
+            ]
+        case "ft":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 0.3048, 2)) m", comment: "英尺→米", isVMode: true),
+                Candidate(text: "\(fmt(value * 30.48, 2)) cm", comment: "英尺→厘米", isVMode: true)
+            ]
+        case "in", "inch":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 2.54, 2)) cm", comment: "英寸→厘米", isVMode: true)
+            ]
+        case "kg":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 2.20462, 2)) lb", comment: "千克→磅", isVMode: true),
+                Candidate(text: "\(fmt(value * 2.0, 2)) 斤", comment: "千克→市斤", isVMode: true)
+            ]
+        case "lb":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 0.453592, 2)) kg", comment: "磅→千克", isVMode: true)
+            ]
+        case "g":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value / 1000.0, 3)) kg", comment: "克→千克", isVMode: true),
+                Candidate(text: "\(fmt(value / 50.0, 2)) 两", comment: "克→市两", isVMode: true)
+            ]
+        case "jin":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 0.5, 2)) kg", comment: "市斤→千克", isVMode: true),
+                Candidate(text: "\(fmt(value * 500.0, 2)) g", comment: "市斤→克", isVMode: true)
+            ]
+        case "tb":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 1024.0, 2)) GB", comment: "TB→GB", isVMode: true)
+            ]
+        case "gb":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 1024.0, 2)) MB", comment: "GB→MB", isVMode: true),
+                Candidate(text: "\(fmt(value / 1024.0, 4)) TB", comment: "GB→TB", isVMode: true)
+            ]
+        case "mb":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value / 1024.0, 3)) GB", comment: "MB→GB", isVMode: true),
+                Candidate(text: "\(fmt(value * 1024.0, 2)) KB", comment: "MB→KB", isVMode: true)
+            ]
+        case "kb":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value / 1024.0, 3)) MB", comment: "KB→MB", isVMode: true)
+            ]
+        case "kmh":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 0.621371, 2)) mph", comment: "km/h→mph", isVMode: true),
+                Candidate(text: "\(fmt(value / 3.6, 2)) m/s", comment: "km/h→m/s", isVMode: true)
+            ]
+        case "mph":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 1.609344, 2)) km/h", comment: "mph→km/h", isVMode: true)
+            ]
+        case "m2", "sqm":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 10.7639, 2)) ft²", comment: "㎡→平方英尺", isVMode: true),
+                Candidate(text: "\(fmt(value / 666.6667, 3)) 亩", comment: "㎡→市亩", isVMode: true)
+            ]
+        case "ft2":
+            guard value >= 0 else { return [] }
+            return [
+                Candidate(text: "\(fmt(value * 0.092903, 2)) m²", comment: "平方英尺→㎡", isVMode: true)
+            ]
+        default:
+            return []
+        }
+    }
+
     private struct MathParser {
         let chars: [Character]
         var pos: Int = 0
+        var depth: Int = 0
+        private static let maxDepth = 32
         
         init(_ chars: [Character]) {
             self.chars = chars
@@ -253,6 +442,9 @@ public final class VModeCalculator: Sendable {
         var isAtEnd: Bool { pos >= chars.count }
         
         mutating func parseExpression() -> Double? {
+            guard depth < Self.maxDepth else { return nil }
+            depth += 1
+            defer { depth -= 1 }
             guard var lhs = parseTerm() else { return nil }
             while !isAtEnd {
                 let op = chars[pos]
@@ -291,6 +483,9 @@ public final class VModeCalculator: Sendable {
         }
         
         mutating func parsePower() -> Double? {
+            guard depth < Self.maxDepth else { return nil }
+            depth += 1
+            defer { depth -= 1 }
             guard let base = parseUnary() else { return nil }
             if !isAtEnd && chars[pos] == "^" {
                 pos += 1
@@ -301,6 +496,9 @@ public final class VModeCalculator: Sendable {
         }
         
         mutating func parseUnary() -> Double? {
+            guard depth < Self.maxDepth else { return nil }
+            depth += 1
+            defer { depth -= 1 }
             if !isAtEnd {
                 if chars[pos] == "+" {
                     pos += 1

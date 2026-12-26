@@ -240,8 +240,20 @@ public enum DoublePinyin {
                 let consumed = candidate.consumedInputLength > 0 ? candidate.consumedInputLength : decoded.count
                 guard let boundary = boundaries.first(where: { $0.end >= consumed }), seen.insert(candidate.text).inserted else { continue }
                 result.append(Candidate(text: candidate.text, comment: candidate.comment,
-                                        pinyin: String(decoded.prefix(consumed)), isEmoji: candidate.isEmoji,
+                                        pinyin: String(decoded.prefix(consumed)), isVMode: candidate.isVMode,
+                                        isEmoji: candidate.isEmoji,
                                         consumedInputLength: boundary.raw))
+            }
+            if AetherSettings.shared.isInlineDateTimeEnabled {
+                let decodedKey = syllables.joined()
+                let liveDT = VModeCalculator.shared.liveDateTimeCandidates(for: decodedKey)
+                if !liveDT.isEmpty {
+                    var dtSlot = min(3, result.count)
+                    for item in liveDT where seen.insert(item.text).inserted {
+                        result.insert(Candidate(text: item.text, comment: item.comment, isVMode: true, consumedInputLength: raw.count), at: dtSlot)
+                        dtSlot += 1
+                    }
+                }
             }
             if stripped.count >= 3 {
                 for word in abbreviationWords(for: stripped) where !UserLexicon.shared.isForgotten(word, for: stripped) && seen.insert(word).inserted {
@@ -263,6 +275,14 @@ public enum DoublePinyin {
         let lm = LanguageModel.shared
         let userLexicon = UserLexicon.shared
         let isSingleToken = (tokens.count == 1)
+        let ctxSuffix = PinyinContext.suffix(precedingText)
+        var personalBigramFollowers = Set<String>()
+        if !ctxSuffix.isEmpty {
+            for len in stride(from: ctxSuffix.count, through: 1, by: -1) {
+                let prevWord = String(ctxSuffix.suffix(len))
+                personalBigramFollowers.formUnion(userLexicon.preferredFollowers(after: prevWord))
+            }
+        }
         var ranked: [RankedEntry] = []
 
         for (variantIdx, syllables) in variants.enumerated() {
@@ -285,6 +305,7 @@ public enum DoublePinyin {
                     text: candidate.text,
                     comment: candidate.comment,
                     pinyin: readingPrefix,
+                    isVMode: candidate.isVMode,
                     isEmoji: candidate.isEmoji,
                     consumedInputLength: boundary.raw
                 )
@@ -303,9 +324,9 @@ public enum DoublePinyin {
                 } else if isFullInput && userLexicon.isExplicitPreference(canonical, for: readingPrefix) {
                     tier = 1
                     primaryScore = weight
-                } else if isFullInput && contextMatches.contains(candidate.text) {
+                } else if isFullInput && (contextMatches.contains(candidate.text) || personalBigramFollowers.contains(candidate.text)) {
                     tier = 2
-                    primaryScore = weight
+                    primaryScore = weight + (personalBigramFollowers.contains(candidate.text) ? 200.0 : 0.0)
                 } else if isFullInput && userLexicon.selectionCount(canonical, for: readingPrefix) > 0 {
                     tier = 3
                     primaryScore = weight + log1p(Double(userLexicon.selectionCount(canonical, for: readingPrefix))) * 25.0
@@ -346,6 +367,16 @@ public enum DoublePinyin {
         result.reserveCapacity(ranked.count + 8)
         for entry in ranked where seen.insert(entry.candidate.text).inserted {
             result.append(entry.candidate)
+        }
+        if AetherSettings.shared.isInlineDateTimeEnabled {
+            var dtSlot = min(3, result.count)
+            for syllables in variants {
+                let liveDT = VModeCalculator.shared.liveDateTimeCandidates(for: syllables.joined())
+                for item in liveDT where seen.insert(item.text).inserted {
+                    result.insert(Candidate(text: item.text, comment: item.comment, isVMode: true, consumedInputLength: raw.count), at: dtSlot)
+                    dtSlot += 1
+                }
+            }
         }
         if stripped.count >= 3 {
             for word in abbreviationWords(for: stripped) where !userLexicon.isForgotten(word, for: stripped) && seen.insert(word).inserted {
