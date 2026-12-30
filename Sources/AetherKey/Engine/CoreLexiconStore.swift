@@ -27,9 +27,11 @@ public final class CoreLexiconStore: @unchecked Sendable {
         unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     }
 
+    #if DEBUG
     private static let sourceRoot: URL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent()
+    #endif
 
     private final class Connection {
         let db: OpaquePointer
@@ -131,7 +133,7 @@ public final class CoreLexiconStore: @unchecked Sendable {
         sqlite3_reset(stmt)
 
         if phraseCache.count >= Self.maxPhraseCacheEntries {
-            phraseCache.removeAll(keepingCapacity: true)
+            Self.pruneHalf(&phraseCache)
         }
         phraseCache[key] = result
         lock.unlock()
@@ -171,7 +173,7 @@ public final class CoreLexiconStore: @unchecked Sendable {
         sqlite3_reset(stmt)
 
         if abbrCache.count >= Self.maxAbbrCacheEntries {
-            abbrCache.removeAll(keepingCapacity: true)
+            Self.pruneHalf(&abbrCache)
         }
         abbrCache[acronym] = entries
         lock.unlock()
@@ -207,12 +209,12 @@ public final class CoreLexiconStore: @unchecked Sendable {
 
         if let found {
             if unigramCache.count >= Self.maxUnigramCacheEntries {
-                unigramCache.removeAll(keepingCapacity: true)
+                Self.pruneHalf(&unigramCache)
             }
             unigramCache[word] = found
         } else {
             if unigramMissCache.count >= Self.maxUnigramCacheEntries {
-                unigramMissCache.removeAll(keepingCapacity: true)
+                Self.pruneHalf(&unigramMissCache)
             }
             unigramMissCache.insert(word)
         }
@@ -249,17 +251,33 @@ public final class CoreLexiconStore: @unchecked Sendable {
 
         if let found {
             if bigramCache.count >= Self.maxBigramCacheEntries {
-                bigramCache.removeAll(keepingCapacity: true)
+                Self.pruneHalf(&bigramCache)
             }
             bigramCache[key] = found
         } else {
             if bigramMissCache.count >= Self.maxBigramCacheEntries {
-                bigramMissCache.removeAll(keepingCapacity: true)
+                Self.pruneHalf(&bigramMissCache)
             }
             bigramMissCache.insert(key)
         }
         lock.unlock()
         return found
+    }
+
+    private static func pruneHalf<K: Hashable, V>(_ cache: inout [K: V]) {
+        let dropCount = cache.count / 2
+        guard dropCount > 0 else { return }
+        for key in cache.keys.prefix(dropCount) {
+            cache.removeValue(forKey: key)
+        }
+    }
+
+    private static func pruneHalf<T: Hashable>(_ set: inout Set<T>) {
+        let dropCount = set.count / 2
+        guard dropCount > 0 else { return }
+        for elem in set.prefix(dropCount) {
+            set.remove(elem)
+        }
     }
 
     // MARK: - Connection Lifecycle
@@ -295,7 +313,9 @@ public final class CoreLexiconStore: @unchecked Sendable {
         } else {
             candidates.append(Bundle.main.url(forResource: "core_lexicon", withExtension: "sqlite"))
             candidates.append(Bundle(for: CoreLexiconStore.self).url(forResource: "core_lexicon", withExtension: "sqlite"))
+            #if DEBUG
             candidates.append(sourceRoot.appendingPathComponent("Resources/core_lexicon.sqlite"))
+            #endif
         }
 
         guard let url = candidates.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {

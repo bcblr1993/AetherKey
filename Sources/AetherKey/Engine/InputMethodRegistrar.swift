@@ -380,12 +380,18 @@ public enum InputMethodRegistrar {
     @MainActor
     public static func refreshSystemAndReenable(
         bundleURL: URL,
-        selectAfterRefresh: Bool
+        selectAfterRefresh: Bool,
+        allowSystemAgentRestart: Bool = true
     ) async -> Bool {
+        // Never SIGKILL system IMK agents from inside the running input method itself;
+        // only external setup/maintenance utilities should restart imklaunchagent/TextInputSwitcher.
+        let shouldRestartAgents = allowSystemAgentRestart && (Bundle.main.bundleIdentifier != bundleID)
         await Task.detached(priority: .userInitiated) {
             invalidateIntlFileCache()
             registerWithLaunchServices(bundleURL: bundleURL)
-            restartStaleSystemInputAgentsSynchronously()
+            if shouldRestartAgents {
+                restartStaleSystemInputAgentsSynchronously()
+            }
         }.value
 
         if let fingerprint = bundleFingerprint(at: bundleURL),

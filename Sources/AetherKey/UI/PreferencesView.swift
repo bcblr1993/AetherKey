@@ -76,6 +76,10 @@ public struct PreferencesView: View {
     @State private var importMode: UserLexicon.ImportMode = .merge
     @State private var statusBanner: String = ""
     @State private var isStatusError: Bool = false
+    @State private var isSyncing: Bool = false
+    @State private var isImporting: Bool = false
+    @State private var wubiEntryCountText: String = "加载中…"
+    @State private var wubiCharCountText: String = "加载中…"
     
     public init() {}
     
@@ -137,13 +141,31 @@ public struct PreferencesView: View {
                         }.controlSize(.small)
                     }
                 }.padding(.horizontal, 28).padding(.vertical, 24)
+                if !statusBanner.isEmpty {
+                    HStack(spacing: 8) {
+                        Label(statusBanner, systemImage: isStatusError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(isStatusError ? .red : .green)
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        Button {
+                            statusBanner = ""
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭提示")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background((isStatusError ? Color.red : Color.green).opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.horizontal, 28)
+                    .padding(.bottom, 10)
+                }
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 16) {
-                        if !statusBanner.isEmpty {
-                            Label(statusBanner, systemImage: isStatusError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(isStatusError ? .red : .green)
-                        }
                         if selectedTab == 0 { generalSettingsCard }
                         else if selectedTab == 1 { lexiconSettingsCard }
                         else if selectedTab == 2 { UpdateSettingsView() }
@@ -677,8 +699,8 @@ public struct PreferencesView: View {
                         .foregroundStyle(.primary)
                     
                     HStack(spacing: 16) {
-                        statBox(value: settings.pinyinScheme == .wubi86 ? WubiEngine.shared.entryCount.formatted() : PinyinLexicon.entryCount.formatted(), label: settings.pinyinScheme == .wubi86 ? "五笔字词编码" : "内置高频词条")
-                        statBox(value: settings.pinyinScheme == .wubi86 ? WubiEngine.shared.characterCount.formatted() : "\(PinyinLexicon.allSyllables.count)", label: settings.pinyinScheme == .wubi86 ? "五笔单字覆盖" : "标准普通话音节")
+                        statBox(value: settings.pinyinScheme == .wubi86 ? wubiEntryCountText : PinyinLexicon.entryCount.formatted(), label: settings.pinyinScheme == .wubi86 ? "五笔字词编码" : "内置高频词条")
+                        statBox(value: settings.pinyinScheme == .wubi86 ? wubiCharCountText : "\(PinyinLexicon.allSyllables.count)", label: settings.pinyinScheme == .wubi86 ? "五笔单字覆盖" : "标准普通话音节")
                         statBox(value: "\(learnedCount)", label: "用户习得词条")
                         statBox(value: "\(learnedBigramCount)", label: "语境搭配学习")
                         statBox(value: "\(totalChars)", label: "累计上屏字数")
@@ -712,11 +734,12 @@ public struct PreferencesView: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         HStack(spacing: 10) {
-                            Button("导入词库…") {
+                            Button(isImporting ? "正在导入…" : "导入词库…") {
                                 importLexiconFromFile()
                             }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
+                            .disabled(isImporting)
 
                             Button("导出完整备份 (.json)…") {
                                 exportLexiconFile(asPlainText: false)
@@ -1258,11 +1281,12 @@ public struct PreferencesView: View {
 
                     Spacer()
 
-                    Button("立即双向同步") {
+                    Button(isSyncing ? "正在同步…" : "立即双向同步") {
                         performManualSync()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(isSyncing)
                 }
 
                 Divider()
@@ -1357,7 +1381,7 @@ public struct PreferencesView: View {
                     }
                     shortcutRow(key: "vjb / vcy / vbq", desc: "快速打开剪贴板（vjb）、常用语（vcy）、符号与表情（vbq）面板")
                     Divider()
-                    shortcutRow(key: "v + 算式 / 数字", desc: "算式求值、人民币大写与中文数字，如 v1+2、v128.5、v123")
+                    shortcutRow(key: "v + 算式 / 单位 / 数字", desc: "算式求值、离线单位换算（v37c、v10km、v10kg、v10gb、v100m2）、人民币大写与中文数字")
                     Divider()
                     shortcutRow(key: "v + 宏关键词", desc: "日期时间、UUID 与常用符号：vnow、vts、vuuid、varrow、vmath、vgreek、vfh")
                 }
@@ -1418,6 +1442,23 @@ public struct PreferencesView: View {
 
     private func refreshStats() {
         let isWubi = settings.pinyinScheme == .wubi86
+        if isWubi {
+            if WubiEngine.isSharedLoaded {
+                wubiEntryCountText = WubiEngine.shared.entryCount.formatted()
+                wubiCharCountText = WubiEngine.shared.characterCount.formatted()
+            } else {
+                wubiEntryCountText = "加载中…"
+                wubiCharCountText = "加载中…"
+                Task.detached(priority: .userInitiated) {
+                    let entryCount = WubiEngine.shared.entryCount.formatted()
+                    let charCount = WubiEngine.shared.characterCount.formatted()
+                    await MainActor.run {
+                        wubiEntryCountText = entryCount
+                        wubiCharCountText = charCount
+                    }
+                }
+            }
+        }
         var seenCustom = Set<String>()
         customList = UserLexicon.shared.allCustomPhrases()
             .filter { $0.pinyin.hasPrefix("wubi86:") == isWubi }
@@ -1451,18 +1492,20 @@ public struct PreferencesView: View {
         panel.allowedContentTypes = [.applicationBundle]
         panel.treatsFilePackagesAsDirectories = false
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let bundleId = Bundle(url: url)?.bundleIdentifier?
-            .trimmingCharacters(in: .whitespacesAndNewlines), !bundleId.isEmpty else {
-            isStatusError = true
-            statusBanner = "未能读取所选应用的 Bundle ID"
-            return
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            guard let bundleId = Bundle(url: url)?.bundleIdentifier?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !bundleId.isEmpty else {
+                isStatusError = true
+                statusBanner = "未能读取所选应用的 Bundle ID"
+                return
+            }
+            let defaultMode = settings.appDefaultMode(for: bundleId) ?? .english
+            settings.setAppDefaultMode(defaultMode, for: bundleId)
+            isStatusError = false
+            let appName = FileManager.default.displayName(atPath: url.path)
+            statusBanner = "已添加 \(appName)（\(bundleId)）：默认\(defaultMode.title)"
         }
-        let defaultMode = settings.appDefaultMode(for: bundleId) ?? .english
-        settings.setAppDefaultMode(defaultMode, for: bundleId)
-        isStatusError = false
-        let appName = FileManager.default.displayName(atPath: url.path)
-        statusBanner = "已添加 \(appName)（\(bundleId)）：默认\(defaultMode.title)"
     }
 
     private func exportLexiconFile(asPlainText: Bool) {
@@ -1477,37 +1520,62 @@ public struct PreferencesView: View {
             panel.nameFieldStringValue = "AetherKey-词库备份.json"
             panel.allowedContentTypes = [.json]
         }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            try UserLexicon.shared.export(to: url)
-            isStatusError = false
-            if asPlainText {
-                statusBanner = "已导出短语词表至 \(url.lastPathComponent)"
-            } else {
-                statusBanner = "已导出词库备份至 \(url.lastPathComponent)（\(learnedCount) 条词频，\(UserLexicon.shared.customPhraseCount) 条短语）"
+        let currentLearned = learnedCount
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task.detached(priority: .userInitiated) {
+                do {
+                    try UserLexicon.shared.export(to: url)
+                    let customCount = UserLexicon.shared.customPhraseCount
+                    await MainActor.run {
+                        isStatusError = false
+                        if asPlainText {
+                            statusBanner = "已导出短语词表至 \(url.lastPathComponent)"
+                        } else {
+                            statusBanner = "已导出词库备份至 \(url.lastPathComponent)（\(currentLearned) 条词频，\(customCount) 条短语）"
+                        }
+                    }
+                } catch {
+                    let message = error.localizedDescription
+                    await MainActor.run {
+                        isStatusError = true
+                        statusBanner = "导出失败：\(message)"
+                    }
+                }
             }
-        } catch {
-            isStatusError = true
-            statusBanner = "导出失败：\(error.localizedDescription)"
         }
     }
 
     private func importLexiconFromFile() {
+        guard !isImporting else { return }
         let panel = NSOpenPanel()
         panel.title = "导入词库备份或短语词表"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.json, .plainText, .tabSeparatedText, .yaml]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let summary = try UserLexicon.shared.importFile(from: url, mode: importMode)
-            refreshStats()
-            isStatusError = false
-            statusBanner = "已\(summary.mode.title)：\(summary.customPhraseCount) 条短语、\(summary.learnedWordCount) 条词频、\(summary.pinnedWordCount) 条置顶"
-        } catch {
-            isStatusError = true
-            statusBanner = "导入失败：\(error.localizedDescription)"
+        let selectedMode = importMode
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            isImporting = true
+            Task.detached(priority: .userInitiated) {
+                do {
+                    let summary = try UserLexicon.shared.importFile(from: url, mode: selectedMode)
+                    await MainActor.run {
+                        isImporting = false
+                        refreshStats()
+                        isStatusError = false
+                        statusBanner = "已\(summary.mode.title)：\(summary.customPhraseCount) 条短语、\(summary.learnedWordCount) 条词频、\(summary.pinnedWordCount) 条置顶"
+                    }
+                } catch {
+                    let message = error.localizedDescription
+                    await MainActor.run {
+                        isImporting = false
+                        isStatusError = true
+                        statusBanner = "导入失败：\(message)"
+                    }
+                }
+            }
         }
     }
 
@@ -1552,21 +1620,35 @@ public struct PreferencesView: View {
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        settings.syncFolderPath = url.path
-        isStatusError = false
-        statusBanner = "已配置同步目录：\(url.path)"
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            settings.syncFolderPath = url.path
+            isStatusError = false
+            statusBanner = "已配置同步目录：\(url.path)"
+        }
     }
 
     private func performManualSync() {
-        do {
-            let result = try syncManager.syncNow()
-            refreshStats()
-            isStatusError = false
-            statusBanner = "同步完成（\(result.syncedFolderURL.lastPathComponent)）：词库短语 \(result.mergedCustomPhrases) 条，学习词 \(result.mergedLearnedWords) 条，常用语 \(result.mergedSnippets) 条"
-        } catch {
-            isStatusError = true
-            statusBanner = "同步失败：\(error.localizedDescription)"
+        guard !isSyncing else { return }
+        isSyncing = true
+        let manager = syncManager
+        Task.detached(priority: .userInitiated) {
+            do {
+                let result = try manager.syncNow()
+                await MainActor.run {
+                    isSyncing = false
+                    refreshStats()
+                    isStatusError = false
+                    statusBanner = "同步完成（\(result.syncedFolderURL.lastPathComponent)）：词库短语 \(result.mergedCustomPhrases) 条，学习词 \(result.mergedLearnedWords) 条，常用语 \(result.mergedSnippets) 条"
+                }
+            } catch {
+                let message = error.localizedDescription
+                await MainActor.run {
+                    isSyncing = false
+                    isStatusError = true
+                    statusBanner = "同步失败：\(message)"
+                }
+            }
         }
     }
 }

@@ -155,8 +155,99 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         return AetherSettings()
     }()
     
+    /// Immutable thread-safe snapshot of all preference values for lock-protected off-main reads.
+    public struct Snapshot: Sendable, Equatable {
+        public var isFourArrowSelectionEnabled: Bool
+        public var pinyinScheme: PinyinScheme
+        public var isPanguSpacingEnabled: Bool
+        public var isSmartPunctuationEnabled: Bool
+        public var isEnglishPunctuationEnabled: Bool
+        public var isTraditionalChineseEnabled: Bool
+        public var isFuzzyPinyinEnabled: Bool
+        public var fuzzyPinyinRules: FuzzyPinyinRules
+        public var isAutoEnglishInTerminalEnabled: Bool
+        public var isUserLearningEnabled: Bool
+        public var defaultViewMode: CandidateViewMode
+        public var candidatePageSize: Int
+        public var candidateFontSize: CGFloat
+        public var candidateLayoutOrientation: CandidateLayoutOrientation
+        public var customAppDefaultModes: [String: AppDefaultInputMode]
+        public var emojiSuggestionStyle: EmojiSuggestionStyle
+        public var isEnglishMixEnabled: Bool
+        public var isInlineDateTimeEnabled: Bool
+        public var isAutoPairPunctuationEnabled: Bool
+        public var isCommaPeriodPagingEnabled: Bool
+        public var isSemicolonSecondCandidateEnabled: Bool
+        public var bracketKeyBehavior: BracketKeyBehavior
+        public var shiftSwitchMode: ShiftSwitchMode
+        public var capsLockSwitchMode: CapsLockSwitchMode
+        public var switchToEnglishBufferAction: SwitchToEnglishBufferAction
+        public var isClipboardHistoryEnabled: Bool
+        public var syncFolderPath: String
+        public var isAutoSyncEnabled: Bool
+        public var isChinaPlacesLexiconEnabled: Bool
+        public var isIdiomsLexiconEnabled: Bool
+        public var isClassicalChineseLexiconEnabled: Bool
+        public var isPoetryLexiconEnabled: Bool
+        public var isLiteraryPriorityEnabled: Bool
+
+        public var usesChinesePunctuation: Bool {
+            isSmartPunctuationEnabled && !isEnglishPunctuationEnabled
+        }
+
+        public var enabledDomainLexicons: DomainLexiconMask {
+            var mask: DomainLexiconMask = []
+            if isChinaPlacesLexiconEnabled { mask.insert(.chinaPlaces) }
+            if isIdiomsLexiconEnabled { mask.insert(.idioms) }
+            if isClassicalChineseLexiconEnabled { mask.insert(.classicalChinese) }
+            if isPoetryLexiconEnabled { mask.insert(.poetry) }
+            return mask
+        }
+
+        fileprivate static let placeholder = Snapshot(
+            isFourArrowSelectionEnabled: false,
+            pinyinScheme: .full,
+            isPanguSpacingEnabled: true,
+            isSmartPunctuationEnabled: true,
+            isEnglishPunctuationEnabled: false,
+            isTraditionalChineseEnabled: false,
+            isFuzzyPinyinEnabled: false,
+            fuzzyPinyinRules: .defaultRules,
+            isAutoEnglishInTerminalEnabled: true,
+            isUserLearningEnabled: true,
+            defaultViewMode: .paging,
+            candidatePageSize: 7,
+            candidateFontSize: 15,
+            candidateLayoutOrientation: .horizontal,
+            customAppDefaultModes: [:],
+            emojiSuggestionStyle: .smartPhrase,
+            isEnglishMixEnabled: true,
+            isInlineDateTimeEnabled: true,
+            isAutoPairPunctuationEnabled: true,
+            isCommaPeriodPagingEnabled: false,
+            isSemicolonSecondCandidateEnabled: false,
+            bracketKeyBehavior: .paging,
+            shiftSwitchMode: .both,
+            capsLockSwitchMode: .systemDefault,
+            switchToEnglishBufferAction: .commitRaw,
+            isClipboardHistoryEnabled: true,
+            syncFolderPath: "",
+            isAutoSyncEnabled: false,
+            isChinaPlacesLexiconEnabled: true,
+            isIdiomsLexiconEnabled: true,
+            isClassicalChineseLexiconEnabled: true,
+            isPoetryLexiconEnabled: true,
+            isLiteraryPriorityEnabled: false
+        )
+    }
+
     private let defaults: UserDefaults
-    private let customAppModesLock = OSAllocatedUnfairLock<[String: AppDefaultInputMode]>(initialState: [:])
+    private let stateLock = OSAllocatedUnfairLock<Snapshot>(initialState: .placeholder)
+
+    /// Lock-protected immutable snapshot safe to read from any queue without racing `@Published`.
+    public var snapshot: Snapshot {
+        stateLock.withLock { $0 }
+    }
     
     private enum Keys {
         static let fourArrowSelection = "aetherkey.settings.fourArrowSelection"
@@ -195,55 +286,86 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
     }
     
     @Published public var isFourArrowSelectionEnabled: Bool {
-        didSet { defaults.set(isFourArrowSelectionEnabled, forKey: Keys.fourArrowSelection) }
+        didSet {
+            stateLock.withLock { $0.isFourArrowSelectionEnabled = isFourArrowSelectionEnabled }
+            defaults.set(isFourArrowSelectionEnabled, forKey: Keys.fourArrowSelection)
+        }
     }
 
     @Published public var pinyinScheme: PinyinScheme {
-        didSet { defaults.set(pinyinScheme.rawValue, forKey: Keys.pinyinScheme) }
+        didSet {
+            stateLock.withLock { $0.pinyinScheme = pinyinScheme }
+            defaults.set(pinyinScheme.rawValue, forKey: Keys.pinyinScheme)
+        }
     }
 
     @Published public var isPanguSpacingEnabled: Bool {
-        didSet { defaults.set(isPanguSpacingEnabled, forKey: Keys.panguSpacing) }
+        didSet {
+            stateLock.withLock { $0.isPanguSpacingEnabled = isPanguSpacingEnabled }
+            defaults.set(isPanguSpacingEnabled, forKey: Keys.panguSpacing)
+        }
     }
     
     @Published public var isSmartPunctuationEnabled: Bool {
-        didSet { defaults.set(isSmartPunctuationEnabled, forKey: Keys.smartPunctuation) }
+        didSet {
+            stateLock.withLock { $0.isSmartPunctuationEnabled = isSmartPunctuationEnabled }
+            defaults.set(isSmartPunctuationEnabled, forKey: Keys.smartPunctuation)
+        }
     }
     
     /// Keep Chinese composition while emitting ASCII punctuation. Off by default.
     @Published public var isEnglishPunctuationEnabled: Bool {
         didSet {
+            stateLock.withLock { $0.isEnglishPunctuationEnabled = isEnglishPunctuationEnabled }
             defaults.set(isEnglishPunctuationEnabled, forKey: Keys.englishPunctuation)
             if oldValue != isEnglishPunctuationEnabled { SmartPunctuation.shared.resetState() }
         }
     }
 
     public var usesChinesePunctuation: Bool {
-        isSmartPunctuationEnabled && !isEnglishPunctuationEnabled
+        snapshot.usesChinesePunctuation
     }
 
     @Published public var isTraditionalChineseEnabled: Bool {
-        didSet { defaults.set(isTraditionalChineseEnabled, forKey: Keys.traditionalChinese) }
+        didSet {
+            stateLock.withLock { $0.isTraditionalChineseEnabled = isTraditionalChineseEnabled }
+            defaults.set(isTraditionalChineseEnabled, forKey: Keys.traditionalChinese)
+        }
     }
 
     @Published public var isFuzzyPinyinEnabled: Bool {
-        didSet { defaults.set(isFuzzyPinyinEnabled, forKey: Keys.fuzzyPinyin) }
+        didSet {
+            stateLock.withLock { $0.isFuzzyPinyinEnabled = isFuzzyPinyinEnabled }
+            defaults.set(isFuzzyPinyinEnabled, forKey: Keys.fuzzyPinyin)
+        }
     }
 
     @Published public var fuzzyPinyinRules: FuzzyPinyinRules {
-        didSet { defaults.set(fuzzyPinyinRules.rawValue, forKey: Keys.fuzzyPinyinRules) }
+        didSet {
+            stateLock.withLock { $0.fuzzyPinyinRules = fuzzyPinyinRules }
+            defaults.set(fuzzyPinyinRules.rawValue, forKey: Keys.fuzzyPinyinRules)
+        }
     }
     
     @Published public var isAutoEnglishInTerminalEnabled: Bool {
-        didSet { defaults.set(isAutoEnglishInTerminalEnabled, forKey: Keys.autoEnglishInTerminal) }
+        didSet {
+            stateLock.withLock { $0.isAutoEnglishInTerminalEnabled = isAutoEnglishInTerminalEnabled }
+            defaults.set(isAutoEnglishInTerminalEnabled, forKey: Keys.autoEnglishInTerminal)
+        }
     }
     
     @Published public var isUserLearningEnabled: Bool {
-        didSet { defaults.set(isUserLearningEnabled, forKey: Keys.userLearning) }
+        didSet {
+            stateLock.withLock { $0.isUserLearningEnabled = isUserLearningEnabled }
+            defaults.set(isUserLearningEnabled, forKey: Keys.userLearning)
+        }
     }
     
     @Published public var defaultViewMode: CandidateViewMode {
-        didSet { defaults.set(defaultViewMode.rawValue, forKey: Keys.defaultViewMode) }
+        didSet {
+            stateLock.withLock { $0.defaultViewMode = defaultViewMode }
+            defaults.set(defaultViewMode.rawValue, forKey: Keys.defaultViewMode)
+        }
     }
 
     @Published public var candidatePageSize: Int {
@@ -253,6 +375,7 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
                 candidatePageSize = clamped
                 return
             }
+            stateLock.withLock { $0.candidatePageSize = clamped }
             defaults.set(clamped, forKey: Keys.candidatePageSize)
         }
     }
@@ -264,101 +387,156 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
                 candidateFontSize = clamped
                 return
             }
+            stateLock.withLock { $0.candidateFontSize = clamped }
             defaults.set(Double(clamped), forKey: Keys.candidateFontSize)
         }
     }
 
     @Published public var candidateLayoutOrientation: CandidateLayoutOrientation {
-        didSet { defaults.set(candidateLayoutOrientation.rawValue, forKey: Keys.candidateLayoutOrientation) }
+        didSet {
+            stateLock.withLock { $0.candidateLayoutOrientation = candidateLayoutOrientation }
+            defaults.set(candidateLayoutOrientation.rawValue, forKey: Keys.candidateLayoutOrientation)
+        }
     }
 
     @Published public var customAppDefaultModes: [String: AppDefaultInputMode] {
         didSet {
-            customAppModesLock.withLock { $0 = customAppDefaultModes }
-            let rawMap = customAppDefaultModes.mapValues(\.rawValue)
+            let current = customAppDefaultModes
+            stateLock.withLock { $0.customAppDefaultModes = current }
+            let rawMap = current.mapValues(\.rawValue)
             defaults.set(rawMap, forKey: Keys.customAppDefaultModes)
         }
     }
 
     @Published public var emojiSuggestionStyle: EmojiSuggestionStyle {
-        didSet { defaults.set(emojiSuggestionStyle.rawValue, forKey: Keys.emojiSuggestionStyle) }
+        didSet {
+            stateLock.withLock { $0.emojiSuggestionStyle = emojiSuggestionStyle }
+            defaults.set(emojiSuggestionStyle.rawValue, forKey: Keys.emojiSuggestionStyle)
+        }
     }
 
     @Published public var isEnglishMixEnabled: Bool {
-        didSet { defaults.set(isEnglishMixEnabled, forKey: Keys.englishMix) }
+        didSet {
+            stateLock.withLock { $0.isEnglishMixEnabled = isEnglishMixEnabled }
+            defaults.set(isEnglishMixEnabled, forKey: Keys.englishMix)
+        }
     }
 
     @Published public var isInlineDateTimeEnabled: Bool {
-        didSet { defaults.set(isInlineDateTimeEnabled, forKey: Keys.inlineDateTime) }
+        didSet {
+            stateLock.withLock { $0.isInlineDateTimeEnabled = isInlineDateTimeEnabled }
+            defaults.set(isInlineDateTimeEnabled, forKey: Keys.inlineDateTime)
+        }
     }
 
     @Published public var isAutoPairPunctuationEnabled: Bool {
-        didSet { defaults.set(isAutoPairPunctuationEnabled, forKey: Keys.autoPairPunctuation) }
+        didSet {
+            stateLock.withLock { $0.isAutoPairPunctuationEnabled = isAutoPairPunctuationEnabled }
+            defaults.set(isAutoPairPunctuationEnabled, forKey: Keys.autoPairPunctuation)
+        }
     }
 
     @Published public var isCommaPeriodPagingEnabled: Bool {
-        didSet { defaults.set(isCommaPeriodPagingEnabled, forKey: Keys.commaPeriodPaging) }
+        didSet {
+            stateLock.withLock { $0.isCommaPeriodPagingEnabled = isCommaPeriodPagingEnabled }
+            defaults.set(isCommaPeriodPagingEnabled, forKey: Keys.commaPeriodPaging)
+        }
     }
 
     @Published public var isSemicolonSecondCandidateEnabled: Bool {
-        didSet { defaults.set(isSemicolonSecondCandidateEnabled, forKey: Keys.semicolonSecondCandidate) }
+        didSet {
+            stateLock.withLock { $0.isSemicolonSecondCandidateEnabled = isSemicolonSecondCandidateEnabled }
+            defaults.set(isSemicolonSecondCandidateEnabled, forKey: Keys.semicolonSecondCandidate)
+        }
     }
 
     @Published public var bracketKeyBehavior: BracketKeyBehavior {
-        didSet { defaults.set(bracketKeyBehavior.rawValue, forKey: Keys.bracketKeyBehavior) }
+        didSet {
+            stateLock.withLock { $0.bracketKeyBehavior = bracketKeyBehavior }
+            defaults.set(bracketKeyBehavior.rawValue, forKey: Keys.bracketKeyBehavior)
+        }
     }
 
     @Published public var shiftSwitchMode: ShiftSwitchMode {
-        didSet { defaults.set(shiftSwitchMode.rawValue, forKey: Keys.shiftSwitchMode) }
+        didSet {
+            stateLock.withLock { $0.shiftSwitchMode = shiftSwitchMode }
+            defaults.set(shiftSwitchMode.rawValue, forKey: Keys.shiftSwitchMode)
+        }
     }
 
     @Published public var capsLockSwitchMode: CapsLockSwitchMode {
-        didSet { defaults.set(capsLockSwitchMode.rawValue, forKey: Keys.capsLockSwitchMode) }
+        didSet {
+            stateLock.withLock { $0.capsLockSwitchMode = capsLockSwitchMode }
+            defaults.set(capsLockSwitchMode.rawValue, forKey: Keys.capsLockSwitchMode)
+        }
     }
 
     @Published public var switchToEnglishBufferAction: SwitchToEnglishBufferAction {
-        didSet { defaults.set(switchToEnglishBufferAction.rawValue, forKey: Keys.switchToEnglishBufferAction) }
+        didSet {
+            stateLock.withLock { $0.switchToEnglishBufferAction = switchToEnglishBufferAction }
+            defaults.set(switchToEnglishBufferAction.rawValue, forKey: Keys.switchToEnglishBufferAction)
+        }
     }
 
     @Published public var isClipboardHistoryEnabled: Bool {
-        didSet { defaults.set(isClipboardHistoryEnabled, forKey: Keys.clipboardHistory) }
+        didSet {
+            stateLock.withLock { $0.isClipboardHistoryEnabled = isClipboardHistoryEnabled }
+            defaults.set(isClipboardHistoryEnabled, forKey: Keys.clipboardHistory)
+        }
     }
 
     @Published public var syncFolderPath: String {
-        didSet { defaults.set(syncFolderPath, forKey: Keys.syncFolderPath) }
+        didSet {
+            let value = syncFolderPath
+            stateLock.withLock { $0.syncFolderPath = value }
+            defaults.set(value, forKey: Keys.syncFolderPath)
+        }
     }
 
     @Published public var isAutoSyncEnabled: Bool {
-        didSet { defaults.set(isAutoSyncEnabled, forKey: Keys.autoSync) }
+        didSet {
+            stateLock.withLock { $0.isAutoSyncEnabled = isAutoSyncEnabled }
+            defaults.set(isAutoSyncEnabled, forKey: Keys.autoSync)
+        }
     }
 
     @Published public var isChinaPlacesLexiconEnabled: Bool {
-        didSet { defaults.set(isChinaPlacesLexiconEnabled, forKey: Keys.chinaPlacesLexicon) }
+        didSet {
+            stateLock.withLock { $0.isChinaPlacesLexiconEnabled = isChinaPlacesLexiconEnabled }
+            defaults.set(isChinaPlacesLexiconEnabled, forKey: Keys.chinaPlacesLexicon)
+        }
     }
 
     @Published public var isIdiomsLexiconEnabled: Bool {
-        didSet { defaults.set(isIdiomsLexiconEnabled, forKey: Keys.idiomsLexicon) }
+        didSet {
+            stateLock.withLock { $0.isIdiomsLexiconEnabled = isIdiomsLexiconEnabled }
+            defaults.set(isIdiomsLexiconEnabled, forKey: Keys.idiomsLexicon)
+        }
     }
 
     @Published public var isClassicalChineseLexiconEnabled: Bool {
-        didSet { defaults.set(isClassicalChineseLexiconEnabled, forKey: Keys.classicalChineseLexicon) }
+        didSet {
+            stateLock.withLock { $0.isClassicalChineseLexiconEnabled = isClassicalChineseLexiconEnabled }
+            defaults.set(isClassicalChineseLexiconEnabled, forKey: Keys.classicalChineseLexicon)
+        }
     }
 
     @Published public var isPoetryLexiconEnabled: Bool {
-        didSet { defaults.set(isPoetryLexiconEnabled, forKey: Keys.poetryLexicon) }
+        didSet {
+            stateLock.withLock { $0.isPoetryLexiconEnabled = isPoetryLexiconEnabled }
+            defaults.set(isPoetryLexiconEnabled, forKey: Keys.poetryLexicon)
+        }
     }
 
     @Published public var isLiteraryPriorityEnabled: Bool {
-        didSet { defaults.set(isLiteraryPriorityEnabled, forKey: Keys.literaryPriority) }
+        didSet {
+            stateLock.withLock { $0.isLiteraryPriorityEnabled = isLiteraryPriorityEnabled }
+            defaults.set(isLiteraryPriorityEnabled, forKey: Keys.literaryPriority)
+        }
     }
 
     public var enabledDomainLexicons: DomainLexiconMask {
-        var mask: DomainLexiconMask = []
-        if isChinaPlacesLexiconEnabled { mask.insert(.chinaPlaces) }
-        if isIdiomsLexiconEnabled { mask.insert(.idioms) }
-        if isClassicalChineseLexiconEnabled { mask.insert(.classicalChinese) }
-        if isPoetryLexiconEnabled { mask.insert(.poetry) }
-        return mask
+        snapshot.enabledDomainLexicons
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -479,14 +657,48 @@ public final class AetherSettings: ObservableObject, @unchecked Sendable {
         self.isClassicalChineseLexiconEnabled = defaults.bool(forKey: Keys.classicalChineseLexicon)
         self.isPoetryLexiconEnabled = defaults.bool(forKey: Keys.poetryLexicon)
         self.isLiteraryPriorityEnabled = defaults.bool(forKey: Keys.literaryPriority)
-        let initialCustomModes = self.customAppDefaultModes
-        self.customAppModesLock.withLock { $0 = initialCustomModes }
+        let initialSnapshot = Snapshot(
+            isFourArrowSelectionEnabled: self.isFourArrowSelectionEnabled,
+            pinyinScheme: self.pinyinScheme,
+            isPanguSpacingEnabled: self.isPanguSpacingEnabled,
+            isSmartPunctuationEnabled: self.isSmartPunctuationEnabled,
+            isEnglishPunctuationEnabled: self.isEnglishPunctuationEnabled,
+            isTraditionalChineseEnabled: self.isTraditionalChineseEnabled,
+            isFuzzyPinyinEnabled: self.isFuzzyPinyinEnabled,
+            fuzzyPinyinRules: self.fuzzyPinyinRules,
+            isAutoEnglishInTerminalEnabled: self.isAutoEnglishInTerminalEnabled,
+            isUserLearningEnabled: self.isUserLearningEnabled,
+            defaultViewMode: self.defaultViewMode,
+            candidatePageSize: self.candidatePageSize,
+            candidateFontSize: self.candidateFontSize,
+            candidateLayoutOrientation: self.candidateLayoutOrientation,
+            customAppDefaultModes: self.customAppDefaultModes,
+            emojiSuggestionStyle: self.emojiSuggestionStyle,
+            isEnglishMixEnabled: self.isEnglishMixEnabled,
+            isInlineDateTimeEnabled: self.isInlineDateTimeEnabled,
+            isAutoPairPunctuationEnabled: self.isAutoPairPunctuationEnabled,
+            isCommaPeriodPagingEnabled: self.isCommaPeriodPagingEnabled,
+            isSemicolonSecondCandidateEnabled: self.isSemicolonSecondCandidateEnabled,
+            bracketKeyBehavior: self.bracketKeyBehavior,
+            shiftSwitchMode: self.shiftSwitchMode,
+            capsLockSwitchMode: self.capsLockSwitchMode,
+            switchToEnglishBufferAction: self.switchToEnglishBufferAction,
+            isClipboardHistoryEnabled: self.isClipboardHistoryEnabled,
+            syncFolderPath: self.syncFolderPath,
+            isAutoSyncEnabled: self.isAutoSyncEnabled,
+            isChinaPlacesLexiconEnabled: self.isChinaPlacesLexiconEnabled,
+            isIdiomsLexiconEnabled: self.isIdiomsLexiconEnabled,
+            isClassicalChineseLexiconEnabled: self.isClassicalChineseLexiconEnabled,
+            isPoetryLexiconEnabled: self.isPoetryLexiconEnabled,
+            isLiteraryPriorityEnabled: self.isLiteraryPriorityEnabled
+        )
+        self.stateLock.withLock { $0 = initialSnapshot }
     }
 
     public func appDefaultMode(for bundleIdentifier: String) -> AppDefaultInputMode? {
         let key = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return nil }
-        return customAppModesLock.withLock { $0[key] }
+        return stateLock.withLock { $0.customAppDefaultModes[key] }
     }
 
     public func setAppDefaultMode(_ mode: AppDefaultInputMode?, for bundleIdentifier: String) {

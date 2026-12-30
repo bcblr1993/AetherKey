@@ -6,8 +6,8 @@ options:
 settings:
   MACOSX_DEPLOYMENT_TARGET: "14.0"
   SWIFT_VERSION: "6.0"
-  MARKETING_VERSION: "3.9.0"
-  CURRENT_PROJECT_VERSION: "2026122606"
+  MARKETING_VERSION: "3.10.0"
+  CURRENT_PROJECT_VERSION: "2026123001"
   ARCHS: "arm64"
 packages:
   Sparkle:
@@ -25,13 +25,10 @@ targets:
         type: folder
       - path: Resources/en.lproj
         type: folder
-      - Resources/AetherKeyMenu.tiff
       - Resources/menubar.pdf
-      - Resources/icon.png
       - Resources/AppIcon.icns
       - Resources/core_lexicon.sqlite
       - Resources/characters.json
-      - Resources/characters-source.json
       - Resources/Unihan-LICENSE.txt
       - Resources/emoji.json
       - Resources/english_lexicon.json

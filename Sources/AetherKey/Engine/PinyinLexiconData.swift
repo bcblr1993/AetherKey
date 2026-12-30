@@ -416,17 +416,21 @@ public enum PinyinLexicon {
         "zuo",
     ]).union(supplementalCharacters.keys.filter { initialExpansions[$0] == nil })
 
+    #if DEBUG
     private static let sourceRoot: URL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent()
+    #endif
 
     /// Official Unihan readings supplement the existing common-character ranking.
     public static let supplementalCharacters: [String: [String]] = {
-        let urls = [
+        var urls: [URL?] = [
             Bundle.main.url(forResource: "characters", withExtension: "json"),
-            Bundle(for: PinyinEngine.self).url(forResource: "characters", withExtension: "json"),
-            sourceRoot.appendingPathComponent("Resources/characters.json")
+            Bundle(for: PinyinEngine.self).url(forResource: "characters", withExtension: "json")
         ]
+        #if DEBUG
+        urls.append(sourceRoot.appendingPathComponent("Resources/characters.json"))
+        #endif
         for case let url? in urls {
             if let data = try? Data(contentsOf: url),
                let rows = try? JSONDecoder().decode([String: String].self, from: data), !rows.isEmpty {
@@ -1492,11 +1496,13 @@ public enum PinyinLexicon {
     private static let fallbackWeightedAbbreviationEntries: [String: [WeightedAbbreviationEntry]] = loadWeightedAbbreviationEntries()
 
     private static func loadLexicon() -> [String: [String]] {
-        let possibleUrls: [URL?] = [
+        var possibleUrls: [URL?] = [
             Bundle.main.url(forResource: "lexicon", withExtension: "json"),
-            Bundle(for: PinyinEngine.self).url(forResource: "lexicon", withExtension: "json"),
-            sourceRoot.appendingPathComponent("Resources/lexicon.json")
+            Bundle(for: PinyinEngine.self).url(forResource: "lexicon", withExtension: "json")
         ]
+        #if DEBUG
+        possibleUrls.append(sourceRoot.appendingPathComponent("Resources/lexicon.json"))
+        #endif
         
         var loaded: [String: [String]] = [:]
         for case let url? in possibleUrls {
@@ -1579,11 +1585,13 @@ public enum PinyinLexicon {
     }
 
     private static func loadCorpusWeights() -> [String: UInt64] {
-        let dictUrls: [URL?] = [
+        var dictUrls: [URL?] = [
             Bundle.main.url(forResource: "wubi86.dict", withExtension: "yaml", subdirectory: "Wubi86"),
-            Bundle(for: PinyinEngine.self).url(forResource: "wubi86.dict", withExtension: "yaml", subdirectory: "Wubi86"),
-            sourceRoot.appendingPathComponent("Resources/Wubi86/wubi86.dict.yaml")
+            Bundle(for: PinyinEngine.self).url(forResource: "wubi86.dict", withExtension: "yaml", subdirectory: "Wubi86")
         ]
+        #if DEBUG
+        dictUrls.append(sourceRoot.appendingPathComponent("Resources/Wubi86/wubi86.dict.yaml"))
+        #endif
         var weights: [String: UInt64] = [:]
         if let url = dictUrls.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.path) }),
            let source = try? String(contentsOf: url, encoding: .utf8) {

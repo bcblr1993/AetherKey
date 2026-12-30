@@ -15,9 +15,11 @@ public final class LanguageModel: @unchecked Sendable {
         let bigrams: [String: Int]
     }
 
+    #if DEBUG
     private static let sourceRoot: URL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent()
+    #endif
 
     private let lock = NSLock()
     private let customResourceURL: URL?
@@ -110,7 +112,9 @@ public final class LanguageModel: @unchecked Sendable {
         } else {
             candidates.append(Bundle.main.url(forResource: "lm", withExtension: "json"))
             candidates.append(Bundle(for: LanguageModel.self).url(forResource: "lm", withExtension: "json"))
+            #if DEBUG
             candidates.append(sourceRoot.appendingPathComponent("Resources/lm.json"))
+            #endif
         }
 
         for case let url? in candidates {

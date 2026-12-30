@@ -30,9 +30,11 @@ public final class UModeChaiziEngine: Sendable {
         let sortedStrokeKeys: [String]
     }
 
+    #if DEBUG
     private static let sourceRoot: URL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent()
+    #endif
 
     private static let strokeCharacters: Set<Character> = ["h", "s", "p", "n", "z"]
 
@@ -226,7 +228,9 @@ public final class UModeChaiziEngine: Sendable {
         } else {
             candidates.append(Bundle.main.url(forResource: "chaizi", withExtension: "json"))
             candidates.append(Bundle(for: UModeChaiziEngine.self).url(forResource: "chaizi", withExtension: "json"))
+            #if DEBUG
             candidates.append(sourceRoot.appendingPathComponent("Resources/chaizi.json"))
+            #endif
         }
 
         for case let url? in candidates {

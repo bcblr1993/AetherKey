@@ -12,11 +12,11 @@ enum EngineWarmup {
         let group = DispatchGroup()
         group.enter()
         state.withLock { $0 = group }
-        let shouldWarmWubi = AetherSettings.shared.pinyinScheme == .wubi86
+        let shouldWarmWubi = AetherSettings.shared.snapshot.pinyinScheme == .wubi86
         DispatchQueue.global(qos: .userInitiated).async {
             PinyinEngine.shared.preload()
             if shouldWarmWubi {
-                _ = WubiEngine.shared.entryCount
+                WubiEngine.preloadSharedInBackground()
             }
             _ = QuickSnippetStore.shared
             _ = EmojiLexicon.primaryMatches(for: "nihao")
@@ -29,6 +29,7 @@ enum EngineWarmup {
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables = Set<AnyCancellable>()
+    private var autoSyncTimer: DispatchSourceTimer?
 
     /// Removes legacy standalone `NSStatusItem` defaults left over from pre-2.0.4 builds
     /// so macOS merges AetherKey exclusively into the system Input Menu dropdown.
@@ -47,11 +48,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         UpdateController.shared.start()
         setupClipboardMonitoring()
         setupSystemSessionAndDisplayObservers()
-        if AetherSettings.shared.isAutoSyncEnabled {
-            DispatchQueue.global(qos: .utility).async {
-                _ = try? LexiconSyncManager.shared.syncNow()
-            }
-        }
+        setupAutoSyncLifecycle()
+        setupSchemeWarmupObserver()
         let url = Bundle.main.bundleURL
         Task {
             let refreshed = await Task.detached(priority: .utility) {
@@ -74,8 +72,52 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        autoSyncTimer?.cancel()
+        autoSyncTimer = nil
         UserLexicon.shared.flushPendingWrites()
+        QuickSnippetStore.shared.flushPendingWrites()
         ClipboardHistoryStore.shared.flushPendingWrites()
+    }
+
+    private func setupAutoSyncLifecycle() {
+        let scheduleOrCancel: (Bool) -> Void = { [weak self] enabled in
+            guard let self else { return }
+            self.autoSyncTimer?.cancel()
+            self.autoSyncTimer = nil
+            guard enabled else { return }
+            DispatchQueue.global(qos: .utility).async {
+                _ = try? LexiconSyncManager.shared.syncNow()
+            }
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + 1800, repeating: 1800, leeway: .seconds(60))
+            timer.setEventHandler {
+                guard AetherSettings.shared.snapshot.isAutoSyncEnabled else { return }
+                _ = try? LexiconSyncManager.shared.syncNow()
+            }
+            self.autoSyncTimer = timer
+            timer.resume()
+        }
+
+        scheduleOrCancel(AetherSettings.shared.isAutoSyncEnabled)
+        AetherSettings.shared.$isAutoSyncEnabled
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { enabled in
+                scheduleOrCancel(enabled)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func setupSchemeWarmupObserver() {
+        AetherSettings.shared.$pinyinScheme
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { scheme in
+                if scheme == .wubi86 {
+                    WubiEngine.preloadSharedInBackground()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     private func setupSystemSessionAndDisplayObservers() {

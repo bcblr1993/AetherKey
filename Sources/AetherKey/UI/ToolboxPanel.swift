@@ -419,6 +419,7 @@ public final class ToolboxPanelState: ObservableObject {
     @Published public var isVisible: Bool = false {
         didSet { onVisibilityChange?(isVisible ? activeTab : nil) }
     }
+    @Published public var allowsDirectKeyFocus: Bool = false
 
     @Published var panelSize: NSSize = NSSize(width: 392, height: 420)
 
@@ -543,7 +544,7 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
         setupPanel()
     }
 
-    public override var canBecomeKey: Bool { false }
+    public override var canBecomeKey: Bool { state.allowsDirectKeyFocus }
     public override var canBecomeMain: Bool { false }
 
     private func setupPanel() {
@@ -574,7 +575,14 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
         contentView = hostingView
     }
 
-    public func show(tab: ToolboxTab? = nil, anchorRect: NSRect?, clientWindowLevel: CGWindowLevel? = nil, elevatedOverlay: Bool = false) {
+    public func show(
+        tab: ToolboxTab? = nil,
+        anchorRect: NSRect?,
+        clientWindowLevel: CGWindowLevel? = nil,
+        elevatedOverlay: Bool = false,
+        allowsDirectKeyFocus: Bool = false
+    ) {
+        state.allowsDirectKeyFocus = allowsDirectKeyFocus
         if let tab {
             state.activeTab = tab
         }
@@ -585,7 +593,7 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
             state.selectedIndex = state.currentRowCount - 1
         }
 
-        StatusHUDHolder.shared.hideImmediately()
+        StatusHUDHolder.hideIfCreated()
         let desiredLevel = CandidateCaretGeometry.effectiveWindowLevel(for: clientWindowLevel, elevatedOverlay: elevatedOverlay)
         let levelChanged = level != desiredLevel
         if levelChanged { level = desiredLevel }
@@ -601,19 +609,29 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
                 fadeCompletion = nil
                 presentationGeneration += 1
                 alphaValue = 1
-                orderFrontRegardless()
+                if allowsDirectKeyFocus {
+                    makeKeyAndOrderFront(nil)
+                } else {
+                    orderFrontRegardless()
+                }
             }
             return
         }
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if !isVisible { alphaValue = reduceMotion ? 1 : 0 }
-        orderFrontRegardless()
+        if allowsDirectKeyFocus {
+            makeKeyAndOrderFront(nil)
+        } else {
+            orderFrontRegardless()
+        }
         fade(to: 1, duration: reduceMotion ? 0 : 0.13)
     }
 
     public func dismiss() {
         guard state.isVisible else { return }
         state.isVisible = false
+        state.searchQuery = ""
+        state.allowsDirectKeyFocus = false
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         fade(to: 0, duration: reduceMotion ? 0 : 0.08) { [weak self] in
             guard let self, !self.state.isVisible else { return }
@@ -672,9 +690,13 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
         let spaceAbove = screen.maxY - caret.maxY - gap - margin
         let showAbove = spaceBelow < height && spaceAbove > spaceBelow
         let rawY = showAbove ? caret.maxY + gap : caret.minY - height - gap
+        let minX = screen.minX + margin
+        let maxX = max(minX, screen.maxX - width - margin)
+        let minY = screen.minY + margin
+        let maxY = max(minY, screen.maxY - height - margin)
         let target = NSRect(
-            x: min(max(caret.minX, screen.minX + margin), screen.maxX - width - margin),
-            y: min(max(rawY, screen.minY + margin), screen.maxY - height - margin),
+            x: min(max(caret.minX, minX), maxX),
+            y: min(max(rawY, minY), maxY),
             width: width,
             height: height
         )
@@ -851,9 +873,29 @@ private struct ToolboxPanelRootView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
 
-            TextField(searchPlaceholder, text: $state.searchQuery)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
+            if state.allowsDirectKeyFocus {
+                TextField(searchPlaceholder, text: $state.searchQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+            } else {
+                HStack(spacing: 0) {
+                    if state.searchQuery.isEmpty {
+                        Text("\(searchPlaceholder)（直接键入筛选）")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    } else {
+                        Text(state.searchQuery)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("▏")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
 
             if !state.searchQuery.isEmpty {
                 Button {
@@ -877,7 +919,10 @@ private struct ToolboxPanelRootView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+                .strokeBorder(
+                    state.searchQuery.isEmpty ? Color.primary.opacity(0.07) : Color.accentColor.opacity(0.45),
+                    lineWidth: state.searchQuery.isEmpty ? 0.5 : 1.0
+                )
         )
     }
 
@@ -1305,7 +1350,7 @@ private struct ToolboxPanelRootView: View {
 
     private var footerBar: some View {
         HStack(spacing: 8) {
-            Text("↑↓ 选择 · Return/1–9 上屏 · Esc 关闭")
+            Text("↑↓←→ 选择 · 键入筛选 · Return/1–9 上屏 · Esc 关闭")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

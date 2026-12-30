@@ -301,7 +301,7 @@ public final class CandidatePanel: NSPanel, @unchecked Sendable {
     /// Fade only on a new presentation; typing and page changes update in place.
     public func show(caretRect: NSRect, clientWindowLevel: CGWindowLevel? = nil, elevatedOverlay: Bool = false) {
         state.syncFromSettings()
-        StatusHUDHolder.shared.hideImmediately()
+        StatusHUDHolder.hideIfCreated()
         let desiredLevel = CandidateCaretGeometry.effectiveWindowLevel(for: clientWindowLevel, elevatedOverlay: elevatedOverlay)
         let levelChanged = self.level != desiredLevel
         if levelChanged { self.level = desiredLevel }
@@ -388,7 +388,18 @@ public final class StatusHUDState: ObservableObject {
 
 @MainActor
 public enum StatusHUDHolder {
-    public static let shared = StatusHUDPanel()
+    private static var _shared: StatusHUDPanel?
+
+    public static var shared: StatusHUDPanel {
+        if let existing = _shared { return existing }
+        let panel = StatusHUDPanel()
+        _shared = panel
+        return panel
+    }
+
+    public static func hideIfCreated() {
+        _shared?.hideImmediately()
+    }
 }
 
 struct StatusHUDView: View {
@@ -487,9 +498,13 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
         let showAbove = (caret.minY - screen.minY - gap - margin) < size.height
             && (screen.maxY - caret.maxY - gap - margin) > (caret.minY - screen.minY - gap - margin)
         let rawY = showAbove ? caret.maxY + gap : caret.minY - size.height - gap
+        let minX = screen.minX + margin
+        let maxX = max(minX, screen.maxX - size.width - margin)
+        let minY = screen.minY + margin
+        let maxY = max(minY, screen.maxY - size.height - margin)
         let frameRect = NSRect(
-            x: min(max(caret.minX, screen.minX + margin), screen.maxX - size.width - margin),
-            y: min(max(rawY, screen.minY + margin), screen.maxY - size.height - margin),
+            x: min(max(caret.minX, minX), maxX),
+            y: min(max(rawY, minY), maxY),
             width: size.width,
             height: size.height
         )
@@ -556,28 +571,56 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
 /// Opt-in, bounded coordinate-only tracing for diagnosing host input-client differences.
 /// No input strings, candidate text, document contents, or window titles are recorded.
 enum CandidateGeometryDiagnostics {
+    private static let writeQueue = DispatchQueue(label: "com.aethernative.AetherKey.geometry-log", qos: .utility)
+
     static var enabled: Bool {
         NSClassFromString("XCTestCase") == nil
             && ProcessInfo.processInfo.environment["XCTestBundlePath"] == nil
             && UserDefaults.standard.string(forKey: "AetherKeyGeometryLog") != nil
     }
 
+    static func validatedLogURL(for rawPath: String) -> URL? {
+        let expanded = (rawPath as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded).standardizedFileURL
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path),
+           let attrs = try? fm.attributesOfItem(atPath: url.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            return nil
+        }
+        let allowedRoots = [
+            fm.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path,
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/AetherKey", isDirectory: true)
+                .standardizedFileURL.resolvingSymlinksInPath().path
+        ]
+        let resolvedParent = url.deletingLastPathComponent().resolvingSymlinksInPath().path
+        guard allowedRoots.contains(where: { resolvedParent == $0 || resolvedParent.hasPrefix($0 + "/") }) else {
+            return nil
+        }
+        return url
+    }
+
     static func record(_ values: [String: String]) {
-        guard enabled, let path = UserDefaults.standard.string(forKey: "AetherKeyGeometryLog") else { return }
-        let url = URL(fileURLWithPath: path)
-        var values = values
-        values["time"] = String(Date().timeIntervalSince1970)
-        guard var data = try? JSONSerialization.data(withJSONObject: values, options: [.sortedKeys]) else { return }
-        data.append(10)
-        do {
-            if !FileManager.default.fileExists(atPath: path) {
-                FileManager.default.createFile(atPath: path, contents: nil, attributes: [.posixPermissions: 0o600])
-            }
-            let file = try FileHandle(forWritingTo: url)
-            defer { try? file.close() }
-            let size = try file.seekToEnd()
-            if size > 131072 { try file.truncate(atOffset: 0); try file.seek(toOffset: 0) }
-            try file.write(contentsOf: data)
-        } catch { /* Diagnostics must never interrupt text input. */ }
+        guard enabled,
+              let rawPath = UserDefaults.standard.string(forKey: "AetherKeyGeometryLog"),
+              let url = validatedLogURL(for: rawPath) else { return }
+        var payload = values
+        payload["time"] = String(Date().timeIntervalSince1970)
+        writeQueue.async {
+            guard var data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
+            data.append(10)
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if !fm.fileExists(atPath: url.path) {
+                    fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                }
+                let file = try FileHandle(forWritingTo: url)
+                defer { try? file.close() }
+                let size = try file.seekToEnd()
+                if size > 131072 { try file.truncate(atOffset: 0); try file.seek(toOffset: 0) }
+                try file.write(contentsOf: data)
+            } catch { /* Diagnostics must never interrupt text input. */ }
+        }
     }
 }

@@ -51,9 +51,11 @@ public final class DomainLexiconStore: @unchecked Sendable {
 
     private static var transientDestructor: sqlite3_destructor_type { unsafeBitCast(-1, to: sqlite3_destructor_type.self) }
 
+    #if DEBUG
     private static let sourceRoot: URL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent()
+    #endif
 
     private final class Connection {
         let db: OpaquePointer
@@ -332,7 +334,9 @@ public final class DomainLexiconStore: @unchecked Sendable {
         } else {
             candidates.append(Bundle.main.url(forResource: "extended_lexicon", withExtension: "sqlite"))
             candidates.append(Bundle(for: DomainLexiconStore.self).url(forResource: "extended_lexicon", withExtension: "sqlite"))
+            #if DEBUG
             candidates.append(sourceRoot.appendingPathComponent("Resources/extended_lexicon.sqlite"))
+            #endif
         }
 
         guard let url = candidates.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {

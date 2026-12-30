@@ -226,4 +226,219 @@ struct FullFeatureMatrixTests {
         #expect(queryCount == 500)
         #expect(avgMs < 5.0, "Average query latency \(String(format: "%.2f", avgMs)) ms exceeded 5.0 ms SLA (total \(String(format: "%.1f", elapsedMs)) ms for \(queryCount) queries)")
     }
+
+    @Test("Audit Hardening: Cross-app SecureEventInput ownership does not block unrelated foreground typing")
+    func crossAppSecureEventInputOwnership() {
+        let myPID = getpid()
+        // Global secure input disabled -> never blocks
+        #expect(!SecureEventInputInspector.isActiveForTargetApp(isGlobalSecureEnabled: false, ownerPID: myPID, targetAppPID: myPID))
+        // Global secure input owned by the target foreground app -> blocks safely
+        #expect(SecureEventInputInspector.isActiveForTargetApp(isGlobalSecureEnabled: true, ownerPID: myPID, targetAppPID: myPID))
+        // Global secure input owned by an unrelated background PID (e.g. Terminal / 1Password / loginwindow) -> does NOT block foreground Chinese typing
+        #expect(!SecureEventInputInspector.isActiveForTargetApp(isGlobalSecureEnabled: true, ownerPID: 1, targetAppPID: myPID))
+        // Unknown owner PID falls back conservatively to active
+        #expect(SecureEventInputInspector.isActiveForTargetApp(isGlobalSecureEnabled: true, ownerPID: nil, targetAppPID: myPID))
+    }
+
+    @Test("Audit Hardening: AetherSettings.snapshot supports concurrent off-main reads alongside writes")
+    func settingsSnapshotConcurrencySafety() async {
+        let suite = "com.aethernative.AetherKey.test.settings-race.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AetherSettings(defaults: defaults)
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                for i in 0..<200 {
+                    settings.syncFolderPath = "/tmp/sync-\(i)"
+                    settings.isClipboardHistoryEnabled = (i % 2 == 0)
+                    settings.isUserLearningEnabled = (i % 3 != 0)
+                    settings.isFuzzyPinyinEnabled = (i % 5 == 0)
+                }
+            }
+            for _ in 0..<6 {
+                group.addTask {
+                    for _ in 0..<300 {
+                        let snap = settings.snapshot
+                        _ = snap.syncFolderPath.count
+                        _ = snap.isClipboardHistoryEnabled
+                        _ = snap.isUserLearningEnabled
+                        _ = snap.enabledDomainLexicons
+                    }
+                }
+            }
+        }
+        #expect(settings.snapshot.syncFolderPath == "/tmp/sync-199")
+    }
+
+    @Test("Audit Hardening: Private 0600 file permissions and expanded clipboard sensitive/secret filtering")
+    func privatePermissionsAndExpandedClipboardFilters() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aetherkey-sec-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lexURL = dir.appendingPathComponent("user_lexicon.json")
+        let lex = UserLexicon(storageURL: lexURL, saveDebounceInterval: 0.0)
+        lex.addCustomPhrase(pinyin: "mimi", phrase: "私有词条")
+        lex.flushPendingWrites()
+
+        let snipURL = dir.appendingPathComponent("snippets.json")
+        let snippets = QuickSnippetStore(storageURL: snipURL)
+        _ = snippets.add(title: "私密", content: "测试内容", shortcutCode: "sm")
+        snippets.flushPendingWrites()
+
+        let clipURL = dir.appendingPathComponent("clipboard.json")
+        let clip = ClipboardHistoryStore(storageURL: clipURL)
+        clip.recordText("普通文本")
+        clip.flushPendingWrites()
+
+        for fileURL in [lexURL, snipURL, clipURL] {
+            let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+            let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            #expect((perms & 0o777) == 0o600, "\(fileURL.lastPathComponent) expected 0600, got \(String(perms, radix: 8))")
+        }
+
+        // Expanded pasteboard types (Bitwarden, KeePassXC, Remote Clipboard)
+        for identifier in ["com.bitwarden.desktop.secret", "org.keepassxc.concealed", "com.apple.is-remote-clipboard"] {
+            let board = NSPasteboard(name: NSPasteboard.Name("aetherkey.sec.\(UUID().uuidString)"))
+            defer { board.releaseGlobally() }
+            board.clearContents()
+            board.declareTypes([.string, NSPasteboard.PasteboardType(identifier)], owner: nil)
+            board.setString("secret-value", forType: .string)
+            #expect(ClipboardHistoryStore.isSensitivePasteboard(board))
+        }
+
+        // Heuristic secret detection (PEM private key & API tokens)
+        #expect(ClipboardHistoryStore.isLikelySensitiveSecret("-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"))
+        #expect(ClipboardHistoryStore.isLikelySensitiveSecret("sk-proj-1234567890abcdef1234567890"))
+        #expect(ClipboardHistoryStore.isLikelySensitiveSecret("ghp_1234567890abcdef1234567890"))
+        #expect(!ClipboardHistoryStore.isLikelySensitiveSecret("今天天气真不错，去公园散步吧"))
+    }
+
+    @Test("Audit Hardening: Two-way sync propagates custom phrase and snippet deletions via tombstones")
+    func syncPropagatesDeletionsViaTombstones() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aetherkey-sync-del-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = root.appendingPathComponent("cloud", isDirectory: true)
+
+        let lexA = UserLexicon(storageURL: root.appendingPathComponent("lexA.json"), saveDebounceInterval: 0.0)
+        let snipA = QuickSnippetStore(storageURL: root.appendingPathComponent("snipA.json"))
+        let lexB = UserLexicon(storageURL: root.appendingPathComponent("lexB.json"), saveDebounceInterval: 0.0)
+        let snipB = QuickSnippetStore(storageURL: root.appendingPathComponent("snipB.json"))
+
+        lexA.addCustomPhrase(pinyin: "shanchu", phrase: "待删短语")
+        let addedSnip = snipA.add(title: "待删", content: "要删除的常用语", shortcutCode: "ds")
+
+        let manager = LexiconSyncManager()
+        _ = try manager.syncNow(lexicon: lexA, snippets: snipA, folderURL: cloud)
+        _ = try manager.syncNow(lexicon: lexB, snippets: snipB, folderURL: cloud)
+        #expect(lexB.allCustomPhrases().contains(where: { $0.phrase == "待删短语" }))
+        #expect(snipB.items.contains(where: { $0.id == addedSnip.id }))
+
+        // Device A deletes both items and syncs; Device B syncs and must NOT resurrect them.
+        lexA.removeCustomPhrase(pinyin: "shanchu", phrase: "待删短语")
+        snipA.remove(id: addedSnip.id)
+        _ = try manager.syncNow(lexicon: lexA, snippets: snipA, folderURL: cloud)
+        _ = try manager.syncNow(lexicon: lexB, snippets: snipB, folderURL: cloud)
+
+        #expect(!lexB.allCustomPhrases().contains(where: { $0.phrase == "待删短语" }))
+        #expect(!snipB.items.contains(where: { $0.id == addedSnip.id }))
+    }
+
+    @Test("Audit Hardening: DoublePinyin supports English mix candidates and geometry log validates sandbox path")
+    func doublePinyinEnglishMixAndGeometryPathValidation() {
+        let settings = AetherSettings.shared
+        let prevEnglishMix = settings.isEnglishMixEnabled
+        defer { settings.isEnglishMixEnabled = prevEnglishMix }
+        settings.isEnglishMixEnabled = true
+
+        let okCands = DoublePinyin.query("ok", scheme: .flypy)
+        #expect(okCands.contains(where: { $0.text == "OK" && $0.comment == "英" }))
+        let bzhanCands = DoublePinyin.query("bzhan", scheme: .microsoft)
+        #expect(bzhanCands.contains(where: { $0.text == "B站" }))
+
+        // Geometry diagnostics must reject arbitrary paths outside temp / ~/Library/Logs/AetherKey
+        #expect(CandidateGeometryDiagnostics.validatedLogURL(for: "/etc/hosts") == nil)
+        #expect(CandidateGeometryDiagnostics.validatedLogURL(for: "/Users/someone/.zshrc") == nil)
+        let allowed = FileManager.default.temporaryDirectory.appendingPathComponent("aetherkey-geom.log").path
+        #expect(CandidateGeometryDiagnostics.validatedLogURL(for: allowed) != nil)
+    }
+
+    @Test("Audit Hardening: Composition length cap, Cmd shortcut cancels without raw leak, and Toolbox live keyboard filter")
+    @MainActor
+    func controllerCapsAndToolboxLiveFilter() {
+        let settings = AetherSettings.shared
+        settings.resetToDefaults()
+        settings.isClipboardHistoryEnabled = false
+        defer {
+            ToolboxPanelHolder.dismissIfCreated()
+            CandidatePanelHolder.dismissIfCreated()
+            settings.resetToDefaults()
+        }
+
+        let client = MockTextInputClient()
+        let controller = AetherInputController(server: nil, delegate: nil, client: client)!
+        controller.activateServer(client)
+
+        func keyEvent(_ ch: String, code: UInt16, mods: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: mods,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: 0,
+                context: nil,
+                characters: ch,
+                charactersIgnoringModifiers: ch,
+                isARepeat: false,
+                keyCode: code
+            )!
+        }
+
+        // 1. Buffer is capped at 96 characters even under runaway key repeats
+        for _ in 0..<120 {
+            _ = controller.handle(keyEvent("a", code: 0), client: client)
+        }
+        #expect(client.markedText.count == 96)
+
+        // 2. Pressing Cmd+Z during active composition cancels marked text without polluting document with raw pinyin
+        let handled = controller.handle(keyEvent("z", code: 6, mods: [.command]), client: client)
+        #expect(!handled)
+        #expect(client.markedText.isEmpty)
+        #expect(client.insertedText.isEmpty)
+
+        // 3. Toolbox live keyboard filter + Backspace + Left/Right navigation + Esc clears filter first then dismisses
+        #expect(controller.handle(keyEvent("e", code: 14, mods: [.control, .shift]), client: client))
+        let toolbox = ToolboxPanelHolder.shared
+        #expect(toolbox.state.isVisible)
+        #expect(toolbox.state.activeTab == .symbols)
+        #expect(!toolbox.canBecomeKey) // Non-activating when driven by IMK host
+
+        // Type "arrow" to live-filter symbols
+        for ch in "arrow" {
+            #expect(controller.handle(keyEvent(String(ch), code: 0), client: client))
+        }
+        #expect(toolbox.state.searchQuery == "arrow")
+        #expect(!toolbox.state.filteredSymbols.isEmpty)
+
+        // Right / Left arrows navigate symbol grid cleanly
+        #expect(controller.handle(keyEvent("", code: 124), client: client))
+        #expect(toolbox.state.selectedIndex == 1)
+        #expect(controller.handle(keyEvent("", code: 123), client: client))
+        #expect(toolbox.state.selectedIndex == 0)
+
+        // Backspace edits filter query
+        #expect(controller.handle(keyEvent("\u{7F}", code: 51), client: client))
+        #expect(toolbox.state.searchQuery == "arro")
+
+        // First Esc clears active filter; second Esc closes toolbox
+        #expect(controller.handle(keyEvent("\u{1B}", code: 53), client: client))
+        #expect(toolbox.state.searchQuery.isEmpty)
+        #expect(toolbox.state.isVisible)
+        #expect(controller.handle(keyEvent("\u{1B}", code: 53), client: client))
+        #expect(!toolbox.state.isVisible)
+    }
 }

@@ -211,20 +211,41 @@ public enum DoublePinyin {
         if scheme == .wubi86 { return WubiEngine.shared.query(raw) }
         guard scheme != .full else { return PinyinEngine.shared.query(rawInput: raw, precedingText: precedingText) }
         let stripped = raw.lowercased().replacingOccurrences(of: "'", with: "")
+        let settingsSnapshot = AetherSettings.shared.snapshot
+
+        func appendEnglishMixCandidates(into result: inout [Candidate], seen: inout Set<String>) {
+            guard settingsSnapshot.isEnglishMixEnabled, !raw.contains("'") else { return }
+            if let mixedExact = EnglishMixEngine.shared.mixedPhraseMatch(for: stripped),
+               !UserLexicon.shared.isForgotten(mixedExact, for: stripped),
+               seen.insert(mixedExact).inserted {
+                result.insert(Candidate(text: mixedExact, pinyin: stripped, consumedInputLength: raw.count), at: min(1, result.count))
+            }
+            if let topEnglish = EnglishMixEngine.shared.exactMatches(for: stripped).first,
+               !UserLexicon.shared.isForgotten(topEnglish.text, for: stripped),
+               seen.insert(topEnglish.text).inserted {
+                let slot = topEnglish.preferFirst && result.isEmpty ? 0 : min(1, result.count)
+                result.insert(Candidate(text: topEnglish.text, comment: "英", consumedInputLength: raw.count), at: slot)
+            }
+        }
+
         guard let tokens = tokens(raw, scheme: scheme), !tokens.isEmpty else {
             var fallback: [Candidate] = []
             var seen = Set<String>()
+            appendEnglishMixCandidates(into: &fallback, seen: &seen)
             for word in abbreviationWords(for: stripped) where !UserLexicon.shared.isForgotten(word, for: stripped) && seen.insert(word).inserted {
                 fallback.append(Candidate(text: word, pinyin: stripped, consumedInputLength: raw.count))
             }
-            fallback.append(Candidate(text: raw, comment: "英", consumedInputLength: raw.count))
+            if !seen.contains(raw) {
+                fallback.append(Candidate(text: raw, comment: "英", consumedInputLength: raw.count))
+            }
             return fallback
         }
         // Preserve genuine layout collisions (for example lo/luo, Microsoft jv -> ju/jue)
         // instead of dropping rare readings, and rank across variants via LanguageModel.
+        // Cap at 8 variants to bound worst-case keystroke latency on multi-syllable collisions.
         var variants: [[String]] = [[]]
         for token in tokens {
-            variants = Array(variants.flatMap { prefix in token.readings.map { prefix + [$0] } }.prefix(16))
+            variants = Array(variants.flatMap { prefix in token.readings.map { prefix + [$0] } }.prefix(8))
         }
 
         if variants.count <= 1, let syllables = variants.first {
@@ -244,7 +265,7 @@ public enum DoublePinyin {
                                         isEmoji: candidate.isEmoji,
                                         consumedInputLength: boundary.raw))
             }
-            if AetherSettings.shared.isInlineDateTimeEnabled {
+            if settingsSnapshot.isInlineDateTimeEnabled {
                 let decodedKey = syllables.joined()
                 let liveDT = VModeCalculator.shared.liveDateTimeCandidates(for: decodedKey)
                 if !liveDT.isEmpty {
@@ -255,12 +276,15 @@ public enum DoublePinyin {
                     }
                 }
             }
+            appendEnglishMixCandidates(into: &result, seen: &seen)
             if stripped.count >= 3 {
                 for word in abbreviationWords(for: stripped) where !UserLexicon.shared.isForgotten(word, for: stripped) && seen.insert(word).inserted {
                     result.append(Candidate(text: word, pinyin: stripped, consumedInputLength: raw.count))
                 }
             }
-            result.append(Candidate(text: raw, comment: "英", consumedInputLength: raw.count))
+            if !seen.contains(raw) {
+                result.append(Candidate(text: raw, comment: "英", consumedInputLength: raw.count))
+            }
             return result
         }
 
@@ -368,7 +392,7 @@ public enum DoublePinyin {
         for entry in ranked where seen.insert(entry.candidate.text).inserted {
             result.append(entry.candidate)
         }
-        if AetherSettings.shared.isInlineDateTimeEnabled {
+        if settingsSnapshot.isInlineDateTimeEnabled {
             var dtSlot = min(3, result.count)
             for syllables in variants {
                 let liveDT = VModeCalculator.shared.liveDateTimeCandidates(for: syllables.joined())
@@ -378,12 +402,15 @@ public enum DoublePinyin {
                 }
             }
         }
+        appendEnglishMixCandidates(into: &result, seen: &seen)
         if stripped.count >= 3 {
             for word in abbreviationWords(for: stripped) where !userLexicon.isForgotten(word, for: stripped) && seen.insert(word).inserted {
                 result.append(Candidate(text: word, pinyin: stripped, consumedInputLength: raw.count))
             }
         }
-        result.append(Candidate(text: raw, comment: "英", consumedInputLength: raw.count))
+        if !seen.contains(raw) {
+            result.append(Candidate(text: raw, comment: "英", consumedInputLength: raw.count))
+        }
         return result
     }
 }

@@ -42,6 +42,7 @@ public final class LexiconSyncManager: ObservableObject, @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let syncExecutionLock = NSLock()
     private var _lastSyncAt: Date?
     private var _lastSyncMessage: String = ""
 
@@ -85,48 +86,63 @@ public final class LexiconSyncManager: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// Performs a two-way merge between local stores and `user_lexicon.json` / `snippets.json` in the target folder.
+    /// Performs a coordinated, mutually-exclusive two-way merge between local stores
+    /// and `user_lexicon.json` / `snippets.json` (+ optional `snippets_tombstones.json`) in the target folder.
     @discardableResult
     public func syncNow(
         lexicon: UserLexicon = .shared,
         snippets: QuickSnippetStore = .shared,
         folderURL: URL? = nil
     ) throws -> SyncResult {
+        syncExecutionLock.lock()
+        defer { syncExecutionLock.unlock() }
+
         do {
             let targetFolder = try resolveSyncFolderURL(explicit: folderURL)
             try FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
 
             let remoteLexiconURL = targetFolder.appendingPathComponent("user_lexicon.json")
             let remoteSnippetsURL = targetFolder.appendingPathComponent("snippets.json")
+            let remoteTombstonesURL = targetFolder.appendingPathComponent("snippets_tombstones.json")
 
             var mergedCustomPhrases = 0
             var mergedLearnedWords = 0
             var mergedSnippets = 0
 
-            if FileManager.default.fileExists(atPath: remoteLexiconURL.path) {
-                let remoteData = try Data(contentsOf: remoteLexiconURL)
-                if !remoteData.isEmpty {
-                    let summary = try lexicon.importData(remoteData, mode: .merge)
-                    mergedCustomPhrases = summary.customPhraseCount
-                    mergedLearnedWords = summary.learnedWordCount
-                }
+            if let remoteData = try coordinatedReadIfPresent(at: remoteLexiconURL), !remoteData.isEmpty {
+                let summary = try lexicon.importData(remoteData, mode: .merge)
+                mergedCustomPhrases = summary.customPhraseCount
+                mergedLearnedWords = summary.learnedWordCount
             }
 
-            if FileManager.default.fileExists(atPath: remoteSnippetsURL.path) {
-                let remoteSnippetsData = try Data(contentsOf: remoteSnippetsURL)
-                if !remoteSnippetsData.isEmpty {
-                    guard let remoteSnippets = try? JSONDecoder().decode([QuickSnippet].self, from: remoteSnippetsData) else {
-                        throw SyncError.invalidRemoteSnippetsFormat
-                    }
-                    mergedSnippets = snippets.mergeSnippets(remoteSnippets)
+            let incomingTombstones: [UUID: Date]
+            if let tombstoneData = try coordinatedReadIfPresent(at: remoteTombstonesURL),
+               !tombstoneData.isEmpty,
+               let decodedTombstones = try? JSONDecoder().decode([UUID: Date].self, from: tombstoneData) {
+                incomingTombstones = decodedTombstones
+            } else {
+                incomingTombstones = [:]
+            }
+
+            if let remoteSnippetsData = try coordinatedReadIfPresent(at: remoteSnippetsURL), !remoteSnippetsData.isEmpty {
+                guard let remoteSnippets = try? JSONDecoder().decode([QuickSnippet].self, from: remoteSnippetsData) else {
+                    throw SyncError.invalidRemoteSnippetsFormat
                 }
+                mergedSnippets = snippets.mergeSnippets(remoteSnippets, incomingTombstones: incomingTombstones)
+            } else if !incomingTombstones.isEmpty {
+                mergedSnippets = snippets.mergeSnippets([], incomingTombstones: incomingTombstones)
             }
 
             let mergedLexiconData = try lexicon.exportJSONData()
-            try mergedLexiconData.write(to: remoteLexiconURL, options: .atomic)
+            try coordinatedWrite(mergedLexiconData, to: remoteLexiconURL)
 
             let mergedSnippetsData = try snippets.exportSnippetsData()
-            try mergedSnippetsData.write(to: remoteSnippetsURL, options: .atomic)
+            try coordinatedWrite(mergedSnippetsData, to: remoteSnippetsURL)
+
+            if !snippets.deletedTombstones.isEmpty {
+                let tombstonesData = try snippets.exportTombstonesData()
+                try coordinatedWrite(tombstonesData, to: remoteTombstonesURL)
+            }
 
             let now = Date()
             let result = SyncResult(
@@ -147,11 +163,49 @@ public final class LexiconSyncManager: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func coordinatedReadIfPresent(at url: URL) throws -> Data? {
+        let fm = FileManager.default
+        if fm.isUbiquitousItem(at: url) {
+            try? fm.startDownloadingUbiquitousItem(at: url)
+        }
+        guard fm.fileExists(atPath: url.path) else { return nil }
+
+        var coordinatorError: NSError?
+        var readResult: Result<Data, Error>?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+            readResult = Result { try Data(contentsOf: coordinatedURL) }
+        }
+        if let coordinatorError {
+            throw coordinatorError
+        }
+        return try readResult?.get()
+    }
+
+    private func coordinatedWrite(_ data: Data, to url: URL) throws {
+        var coordinatorError: NSError?
+        var writeError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordinatorError) { coordinatedURL in
+            do {
+                try SecureFileWriter.writePrivate(data, to: coordinatedURL)
+            } catch {
+                writeError = error
+            }
+        }
+        if let coordinatorError {
+            throw coordinatorError
+        }
+        if let writeError {
+            throw writeError
+        }
+    }
+
     private func resolveSyncFolderURL(explicit folderURL: URL?) throws -> URL {
         if let folderURL {
             return folderURL
         }
-        let configured = AetherSettings.shared.syncFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let configured = AetherSettings.shared.snapshot.syncFolderPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !configured.isEmpty {
             let expanded = (configured as NSString).expandingTildeInPath
             return URL(fileURLWithPath: expanded, isDirectory: true)

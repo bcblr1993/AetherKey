@@ -2,6 +2,37 @@ import AppKit
 import Combine
 import Foundation
 
+/// Atomic private-file writer ensuring local user data is written with owner-only (`0600`)
+/// permissions inside an owner-only (`0700`) directory, preventing world-readable exposure.
+enum SecureFileWriter {
+    static func writePrivate(_ data: Data, to url: URL, tightenDirectoryPermissions: Bool = false) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        if tightenDirectoryPermissions {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        }
+        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        guard fm.createFile(atPath: tempURL.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            try data.write(to: url, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            return
+        }
+        do {
+            _ = try fm.replaceItemAt(url, withItemAt: tempURL, backupItemName: nil, options: [])
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            try? fm.removeItem(at: tempURL)
+            throw error
+        }
+    }
+
+    static func hardenExistingFile(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}
+
 /// User-defined reusable text snippet with optional quick-trigger shortcut code.
 public struct QuickSnippet: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
@@ -69,12 +100,21 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
 
     private let lock = NSLock()
     private let storageURL: URL
+    private let saveQueue = DispatchQueue(label: "com.aethernative.AetherKey.snippets-save", qos: .utility)
+    private let persistAsynchronously: Bool
     private var storageItems: [QuickSnippet] = []
+    private var deletedIDs: [UUID: Date] = [:]
 
     public var items: [QuickSnippet] {
         lock.lock()
         defer { lock.unlock() }
         return storageItems
+    }
+
+    public var deletedTombstones: [UUID: Date] {
+        lock.lock()
+        defer { lock.unlock() }
+        return deletedIDs
     }
 
     private func notifyItemsChanged() {
@@ -89,7 +129,17 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
 
     public init(storageURL: URL? = nil) {
         self.storageURL = storageURL ?? Self.defaultStorageURL
+        let env = ProcessInfo.processInfo.environment
+        let isTest = env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil
+            || env["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+        self.persistAsynchronously = (storageURL == nil && !isTest)
         loadFromDisk()
+    }
+
+    public func flushPendingWrites() {
+        saveQueue.sync {}
     }
 
     @discardableResult
@@ -147,6 +197,7 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
         lock.lock()
         var next = storageItems
         next.removeAll { $0.id == id }
+        deletedIDs[id] = Date()
         storageItems = next
         persistLocked(next)
         lock.unlock()
@@ -201,13 +252,36 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
     }
 
     @discardableResult
-    public func mergeSnippets(_ incoming: [QuickSnippet]) -> Int {
-        guard !incoming.isEmpty else { return 0 }
+    public func mergeSnippets(_ incoming: [QuickSnippet], incomingTombstones: [UUID: Date] = [:]) -> Int {
+        guard !incoming.isEmpty || !incomingTombstones.isEmpty else { return 0 }
         lock.lock()
         var next = storageItems
         var mergedCount = 0
 
+        for (id, deletedAt) in incomingTombstones {
+            if let existingDeleted = deletedIDs[id] {
+                if deletedAt > existingDeleted {
+                    deletedIDs[id] = deletedAt
+                }
+            } else {
+                deletedIDs[id] = deletedAt
+            }
+        }
+
+        // Apply tombstones to local items that were not updated after deletion.
+        let beforeTombstoneCount = next.count
+        next.removeAll { item in
+            guard let deletedAt = deletedIDs[item.id] else { return false }
+            return deletedAt >= item.updatedAt
+        }
+        if next.count != beforeTombstoneCount {
+            mergedCount += beforeTombstoneCount - next.count
+        }
+
         for rawItem in incoming where !rawItem.content.isEmpty {
+            if let deletedAt = deletedIDs[rawItem.id], deletedAt >= rawItem.updatedAt {
+                continue
+            }
             var item = rawItem
             item.shortcutCode = Self.normalizeShortcut(rawItem.shortcutCode)
 
@@ -249,6 +323,15 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
         return mergedCount
     }
 
+    public func exportTombstonesData() throws -> Data {
+        lock.lock()
+        let snapshot = deletedIDs
+        lock.unlock()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(snapshot)
+    }
+
     private static func normalizeShortcut(_ code: String) -> String {
         code.lowercased()
             .replacingOccurrences(of: "'", with: "")
@@ -264,6 +347,7 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
     }
 
     private func loadFromDisk() {
+        SecureFileWriter.hardenExistingFile(at: storageURL)
         guard FileManager.default.fileExists(atPath: storageURL.path),
               let data = try? Data(contentsOf: storageURL),
               !data.isEmpty else {
@@ -273,6 +357,7 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
             let backupURL = storageURL.appendingPathExtension("corrupt")
             try? FileManager.default.removeItem(at: backupURL)
             try? FileManager.default.moveItem(at: storageURL, to: backupURL)
+            SecureFileWriter.hardenExistingFile(at: backupURL)
             return
         }
         let sorted = Self.sorted(decoded)
@@ -283,12 +368,19 @@ public final class QuickSnippetStore: ObservableObject, @unchecked Sendable {
     }
 
     private func persistLocked(_ snapshot: [QuickSnippet]) {
-        let dir = storageURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        if let data = try? encoder.encode(snapshot) {
-            try? data.write(to: storageURL, options: .atomic)
+        let url = storageURL
+        let shouldTightenDir = (url == Self.defaultStorageURL)
+        let writeBlock: @Sendable () -> Void = {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            if let data = try? encoder.encode(snapshot) {
+                try? SecureFileWriter.writePrivate(data, to: url, tightenDirectoryPermissions: shouldTightenDir)
+            }
+        }
+        if persistAsynchronously {
+            saveQueue.async(execute: writeBlock)
+        } else {
+            writeBlock()
         }
     }
 }
@@ -316,13 +408,27 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
         "org.nspasteboard.AutoGeneratedType",
-        "com.agilebits.onepassword"
+        "com.agilebits.onepassword",
+        "com.apple.is-remote-clipboard",
+        "de.petermaurer.TransientPasteboardType",
+        "com.typeit4me.clipping",
+        "Pasteboard generator type",
+        "com.apple.Passwords",
+        "net.antelle.keeweb"
+    ]
+
+    private static let sensitiveTypePrefixes: [String] = [
+        "com.agilebits.onepassword",
+        "com.bitwarden.",
+        "org.keepassxc.",
+        "com.dashlane.",
+        "com.lastpass.",
+        "com.apple.Passwords"
     ]
 
     private let lock = NSLock()
     private let storageURL: URL
     private let maxItems: Int
-    private let monitorQueue = DispatchQueue(label: "com.aethernative.AetherKey.clipboard-monitor", qos: .utility)
     private let saveQueue = DispatchQueue(label: "com.aethernative.AetherKey.clipboard-save", qos: .utility)
     private let persistAsynchronously: Bool
     private var monitorTimer: DispatchSourceTimer?
@@ -366,23 +472,33 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     }
 
     public func startMonitoring() {
-        let generalName = NSPasteboard.general.name.rawValue
-        let changeCount = NSPasteboard.general.changeCount
-        lock.lock()
-        if monitorTimer != nil {
-            lock.unlock()
-            return
-        }
-        lastChangeCounts[generalName] = changeCount
+        let startBlock: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            let generalName = NSPasteboard.general.name.rawValue
+            let changeCount = NSPasteboard.general.changeCount
+            self.lock.lock()
+            if self.monitorTimer != nil {
+                self.lock.unlock()
+                return
+            }
+            self.lastChangeCounts[generalName] = changeCount
 
-        let timer = DispatchSource.makeTimerSource(queue: monitorQueue)
-        timer.schedule(deadline: .now() + .milliseconds(1200), repeating: .milliseconds(1200), leeway: .milliseconds(400))
-        timer.setEventHandler { [weak self] in
-            self?.capturePasteboardIfNeeded(.general)
+            // Poll NSPasteboard.general strictly on the main queue (AppKit is not thread-safe).
+            // Checking `changeCount` is a fast O(1) read; disk writes remain asynchronous on `saveQueue`.
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(1200), repeating: .milliseconds(1200), leeway: .milliseconds(400))
+            timer.setEventHandler { [weak self] in
+                self?.capturePasteboardIfNeeded(.general)
+            }
+            self.monitorTimer = timer
+            self.lock.unlock()
+            timer.resume()
         }
-        monitorTimer = timer
-        lock.unlock()
-        timer.resume()
+        if Thread.isMainThread {
+            startBlock()
+        } else {
+            DispatchQueue.main.async(execute: startBlock)
+        }
     }
 
     public func stopMonitoring() {
@@ -394,7 +510,7 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     }
 
     public func capturePasteboardIfNeeded(_ pasteboard: NSPasteboard = .general) {
-        guard AetherSettings.shared.isClipboardHistoryEnabled else { return }
+        guard AetherSettings.shared.snapshot.isClipboardHistoryEnabled else { return }
 
         let pbName = pasteboard.name.rawValue
         let currentCount = pasteboard.changeCount
@@ -408,6 +524,7 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
 
         guard !Self.isSensitivePasteboard(pasteboard) else { return }
         guard let text = pasteboard.string(forType: .string) else { return }
+        guard !Self.isLikelySensitiveSecret(text) else { return }
         recordText(text)
     }
 
@@ -423,7 +540,24 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
             if sensitiveTypeIdentifiers.contains(identifier) {
                 return true
             }
-            if identifier.hasPrefix("com.agilebits.onepassword") {
+            if sensitiveTypePrefixes.contains(where: { identifier.hasPrefix($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Heuristic guard preventing obvious cryptographic private keys and cloud/LLM API tokens
+    /// copied from terminals or web dashboards from being written to local clipboard history.
+    public static func isLikelySensitiveSecret(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 16 else { return false }
+        if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+            return true
+        }
+        if !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }) {
+            let secretPrefixes = ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "AKIA", "AIza", "xoxb-", "xoxp-"]
+            if secretPrefixes.contains(where: { trimmed.hasPrefix($0) }) && trimmed.count >= 20 {
                 return true
             }
         }
@@ -528,6 +662,7 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
     }
 
     private func loadFromDisk() {
+        SecureFileWriter.hardenExistingFile(at: storageURL)
         guard FileManager.default.fileExists(atPath: storageURL.path),
               let data = try? Data(contentsOf: storageURL),
               !data.isEmpty else {
@@ -537,6 +672,7 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
             let backupURL = storageURL.appendingPathExtension("corrupt")
             try? FileManager.default.removeItem(at: backupURL)
             try? FileManager.default.moveItem(at: storageURL, to: backupURL)
+            SecureFileWriter.hardenExistingFile(at: backupURL)
             return
         }
         let sorted = Self.sortedAndTrimmed(decoded, maxItems: maxItems)
@@ -548,13 +684,12 @@ public final class ClipboardHistoryStore: ObservableObject, @unchecked Sendable 
 
     private func persistLocked(_ snapshot: [ClipboardItem]) {
         let url = storageURL
+        let shouldTightenDir = (url == Self.defaultStorageURL)
         let writeBlock: @Sendable () -> Void = {
-            let dir = url.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
             if let data = try? encoder.encode(snapshot) {
-                try? data.write(to: url, options: .atomic)
+                try? SecureFileWriter.writePrivate(data, to: url, tightenDirectoryPermissions: shouldTightenDir)
             }
         }
         if persistAsynchronously {

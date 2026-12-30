@@ -15,6 +15,10 @@ public final class UserLexicon: @unchecked Sendable {
     private var forgottenWords: [String: [String]] = [:]
     /// Bounded personal bigram table: prevWord -> (nextWord -> count)
     private var userBigrams: [String: [String: Int]] = [:]
+    /// Tombstones for deleted custom phrases so two-way sync propagates deletions cleanly.
+    private var deletedCustomPhrases: [String: [String]] = [:]
+    private static let maxFrequencyKeys = 6_000
+    private static let maxFrequencyWordsPerKey = 16
     private static let maxBigramPrevKeys = 1500
     private static let maxBigramFollowersPerPrev = 12
     private var cachedLearnedEntryCount: Int = 0
@@ -53,6 +57,7 @@ public final class UserLexicon: @unchecked Sendable {
         var pinnedWords: [String: [String]]?
         var forgottenWords: [String: [String]]?
         var userBigrams: [String: [String: Int]]?
+        var deletedCustomPhrases: [String: [String]]?
     }
 
     public enum ImportMode: String, CaseIterable, Identifiable, Sendable {
@@ -103,7 +108,7 @@ public final class UserLexicon: @unchecked Sendable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !word.isEmpty else { return }
         
-        let learn = AetherSettings.shared.isUserLearningEnabled && Self.isValidLearnableEntry(key: key, word: word)
+        let learn = AetherSettings.shared.snapshot.isUserLearningEnabled && Self.isValidLearnableEntry(key: key, word: word)
         lock.lock()
         totalCommittedCharsCount += word.count
         if learn, !(forgottenWords[key] ?? []).contains(word) {
@@ -113,6 +118,7 @@ public final class UserLexicon: @unchecked Sendable {
             }
             wordMap[word, default: 0] += 1
             frequencyTable[key] = wordMap
+            enforceFrequencyLimitsLocked(protectedKey: key)
         }
         persistLocked()
         lock.unlock()
@@ -157,7 +163,7 @@ public final class UserLexicon: @unchecked Sendable {
     /// Records a personal contextual bigram (`prev` immediately followed by `next`) for offline
     /// lattice & next-word adaptation. Bounded in size so memory and disk stay compact.
     public func recordBigram(prev: String, next: String) {
-        guard AetherSettings.shared.isUserLearningEnabled else { return }
+        guard AetherSettings.shared.snapshot.isUserLearningEnabled else { return }
         guard (1...6).contains(prev.count), (1...6).contains(next.count),
               prev.count >= 2 || next.count >= 2,
               Self.isAllCJK(prev), Self.isAllCJK(next) else {
@@ -166,14 +172,49 @@ public final class UserLexicon: @unchecked Sendable {
         lock.lock()
         var followers = userBigrams[prev] ?? [:]
         followers[next, default: 0] += 1
-        if followers.count > Self.maxBigramFollowersPerPrev {
+        userBigrams[prev] = followers
+        enforceBigramLimitsLocked()
+        persistLocked()
+        lock.unlock()
+    }
+
+    private func enforceFrequencyLimitsLocked(protectedKey: String? = nil) {
+        if let key = protectedKey, var wordMap = frequencyTable[key], wordMap.count > Self.maxFrequencyWordsPerKey {
+            let explicit = Set((customPhrases[key] ?? []) + (pinnedWords[key] ?? []))
+            let kept = wordMap.sorted { lhs, rhs in
+                let lhsExp = explicit.contains(lhs.key)
+                let rhsExp = explicit.contains(rhs.key)
+                if lhsExp != rhsExp { return lhsExp }
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }.prefix(Self.maxFrequencyWordsPerKey)
+            wordMap = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+            frequencyTable[key] = wordMap
+            recomputeLearnedEntryCountLocked()
+        }
+        if frequencyTable.count > Self.maxFrequencyKeys {
+            let explicitKeys = Set(customPhrases.keys).union(pinnedWords.keys)
+            let ranked = frequencyTable.map { key, map -> (String, Bool, Int) in
+                (key, explicitKeys.contains(key), map.values.reduce(0, +))
+            }.sorted { lhs, rhs in
+                if lhs.1 != rhs.1 { return lhs.1 }
+                if lhs.2 != rhs.2 { return lhs.2 > rhs.2 }
+                return lhs.0 < rhs.0
+            }.prefix(Self.maxFrequencyKeys)
+            let keep = Set(ranked.map(\.0))
+            frequencyTable = frequencyTable.filter { keep.contains($0.key) }
+            recomputeLearnedEntryCountLocked()
+        }
+    }
+
+    private func enforceBigramLimitsLocked() {
+        for (prev, followers) in userBigrams where followers.count > Self.maxBigramFollowersPerPrev {
             let trimmed = followers.sorted {
                 if $0.value != $1.value { return $0.value > $1.value }
                 return $0.key < $1.key
             }.prefix(Self.maxBigramFollowersPerPrev)
-            followers = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+            userBigrams[prev] = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
         }
-        userBigrams[prev] = followers
         if userBigrams.count > Self.maxBigramPrevKeys {
             let ranked = userBigrams.map { ($0.key, $0.value.values.reduce(0, +)) }
                 .sorted { $0.1 > $1.1 }
@@ -181,8 +222,6 @@ public final class UserLexicon: @unchecked Sendable {
             let keep = Set(ranked.map(\.0))
             userBigrams = userBigrams.filter { keep.contains($0.key) }
         }
-        persistLocked()
-        lock.unlock()
     }
 
     /// Rolls back a single bigram increment when the user immediately backspaces a mistaken commit.
@@ -208,7 +247,7 @@ public final class UserLexicon: @unchecked Sendable {
     /// Returns a positive transition score bonus (in the same `100 * log10` scale as `LanguageModel`)
     /// for a personally learned `(prev, next)` pair.
     public func bigramBonus(prev: String, next: String) -> Double {
-        guard !prev.isEmpty, !next.isEmpty, AetherSettings.shared.isUserLearningEnabled else { return 0.0 }
+        guard !prev.isEmpty, !next.isEmpty, AetherSettings.shared.snapshot.isUserLearningEnabled else { return 0.0 }
         lock.lock()
         let count = userBigrams[prev]?[next] ?? 0
         lock.unlock()
@@ -218,7 +257,7 @@ public final class UserLexicon: @unchecked Sendable {
 
     /// Returns personally learned follower words after `prevWord`, ordered by descending count.
     public func preferredFollowers(after prevWord: String) -> [String] {
-        guard !prevWord.isEmpty, AetherSettings.shared.isUserLearningEnabled else { return [] }
+        guard !prevWord.isEmpty, AetherSettings.shared.snapshot.isUserLearningEnabled else { return [] }
         lock.lock()
         let followers = userBigrams[prevWord]
         lock.unlock()
@@ -288,6 +327,10 @@ public final class UserLexicon: @unchecked Sendable {
         
         lock.lock()
         forgottenWords[key]?.removeAll { $0 == trimmedPhrase }
+        deletedCustomPhrases[key]?.removeAll { $0 == trimmedPhrase }
+        if deletedCustomPhrases[key]?.isEmpty == true {
+            deletedCustomPhrases.removeValue(forKey: key)
+        }
         var list = customPhrases[key] ?? []
         list.removeAll(where: { $0 == trimmedPhrase })
         list.insert(trimmedPhrase, at: 0)
@@ -308,12 +351,16 @@ public final class UserLexicon: @unchecked Sendable {
     public func removeCustomPhrase(pinyin: String, phrase: String) {
         let key = pinyin.lowercased().replacingOccurrences(of: "'", with: "")
         lock.lock()
+        let existed = customPhrases[key]?.contains(phrase) == true
         customPhrases[key]?.removeAll(where: { $0 == phrase })
         if customPhrases[key]?.isEmpty == true {
             customPhrases.removeValue(forKey: key)
         }
         if frequencyTable[key]?.removeValue(forKey: phrase) != nil {
             cachedLearnedEntryCount = max(0, cachedLearnedEntryCount - 1)
+        }
+        if existed, !(deletedCustomPhrases[key] ?? []).contains(phrase) {
+            deletedCustomPhrases[key, default: []].append(phrase)
         }
         persistLocked()
         lock.unlock()
@@ -322,7 +369,7 @@ public final class UserLexicon: @unchecked Sendable {
     /// Returns user-preferred words for the given normalized pinyin key, sorted by descending frequency.
     public func preferredWords(for key: String) -> [String] {
         let normalized = key.lowercased().replacingOccurrences(of: "'", with: "")
-        let learningEnabled = AetherSettings.shared.isUserLearningEnabled
+        let learningEnabled = AetherSettings.shared.snapshot.isUserLearningEnabled
         lock.lock()
         defer { lock.unlock() }
         
@@ -487,7 +534,8 @@ public final class UserLexicon: @unchecked Sendable {
             totalCommittedCharsCount: totalCommittedCharsCount,
             pinnedWords: pinnedWords,
             forgottenWords: forgottenWords,
-            userBigrams: userBigrams
+            userBigrams: userBigrams,
+            deletedCustomPhrases: deletedCustomPhrases.isEmpty ? nil : deletedCustomPhrases
         )
         lock.unlock()
 
@@ -688,6 +736,7 @@ public final class UserLexicon: @unchecked Sendable {
         let cleanCustom = cleanWordListMap(raw.customPhrases)
         let cleanPinned = cleanWordListMap(raw.pinnedWords)
         let cleanForgotten = cleanWordListMap(raw.forgottenWords)
+        let cleanDeletedCustom = cleanWordListMap(raw.deletedCustomPhrases)
 
         var cleanFreq: [String: [String: Int]] = [:]
         for (rawKey, wordMap) in raw.frequencyTable {
@@ -725,7 +774,8 @@ public final class UserLexicon: @unchecked Sendable {
             totalCommittedCharsCount: max(0, raw.totalCommittedCharsCount),
             pinnedWords: cleanPinned,
             forgottenWords: cleanForgotten,
-            userBigrams: cleanBigrams
+            userBigrams: cleanBigrams,
+            deletedCustomPhrases: cleanDeletedCustom
         )
     }
 
@@ -741,6 +791,7 @@ public final class UserLexicon: @unchecked Sendable {
             pinnedWords = imported.pinnedWords ?? [:]
             forgottenWords = imported.forgottenWords ?? [:]
             userBigrams = imported.userBigrams ?? [:]
+            deletedCustomPhrases = imported.deletedCustomPhrases ?? [:]
             for (key, words) in customPhrases {
                 var map = frequencyTable[key] ?? [:]
                 for word in words {
@@ -757,6 +808,20 @@ public final class UserLexicon: @unchecked Sendable {
 
         case .merge:
             totalCommittedCharsCount = max(totalCommittedCharsCount, imported.totalCommittedCharsCount)
+            for (key, words) in imported.deletedCustomPhrases ?? [:] {
+                var list = deletedCustomPhrases[key] ?? []
+                for word in words where !list.contains(word) {
+                    list.append(word)
+                }
+                if !list.isEmpty { deletedCustomPhrases[key] = list }
+            }
+            for (key, deletedWords) in deletedCustomPhrases {
+                guard !deletedWords.isEmpty else { continue }
+                customPhrases[key]?.removeAll { deletedWords.contains($0) }
+                if customPhrases[key]?.isEmpty == true {
+                    customPhrases.removeValue(forKey: key)
+                }
+            }
             for (key, words) in imported.forgottenWords ?? [:] {
                 var list = forgottenWords[key] ?? []
                 for word in words where !list.contains(word) {
@@ -765,9 +830,10 @@ public final class UserLexicon: @unchecked Sendable {
                 if !list.isEmpty { forgottenWords[key] = list }
             }
             for (key, words) in imported.customPhrases {
+                let tombstoned = Set(deletedCustomPhrases[key] ?? [])
                 var list = customPhrases[key] ?? []
                 var freqMap = frequencyTable[key] ?? [:]
-                for word in words {
+                for word in words where !tombstoned.contains(word) {
                     if !list.contains(word) {
                         list.append(word)
                     }
@@ -804,6 +870,8 @@ public final class UserLexicon: @unchecked Sendable {
             }
         }
 
+        enforceFrequencyLimitsLocked()
+        enforceBigramLimitsLocked()
         recomputeLearnedEntryCountLocked()
         persistLocked()
         return ImportSummary(
@@ -895,9 +963,21 @@ public final class UserLexicon: @unchecked Sendable {
     }
 
     public func selectionCount(_ word: String, for pinyin: String) -> Int {
-        guard AetherSettings.shared.isUserLearningEnabled else { return 0 }
+        guard AetherSettings.shared.snapshot.isUserLearningEnabled else { return 0 }
         lock.lock(); defer { lock.unlock() }
         return frequencyTable[normalized(pinyin)]?[word] ?? 0
+    }
+
+    private func makeSnapshotLocked() -> PersistedData {
+        PersistedData(
+            frequencyTable: frequencyTable,
+            customPhrases: customPhrases,
+            totalCommittedCharsCount: totalCommittedCharsCount,
+            pinnedWords: pinnedWords,
+            forgottenWords: forgottenWords,
+            userBigrams: userBigrams,
+            deletedCustomPhrases: deletedCustomPhrases.isEmpty ? nil : deletedCustomPhrases
+        )
     }
 
     /// Schedule coalesced persistence while holding `lock`.
@@ -907,12 +987,7 @@ public final class UserLexicon: @unchecked Sendable {
         hasPendingSave = true
         if saveDebounceInterval <= 0 {
             hasPendingSave = false
-            let snapshot = PersistedData(
-                frequencyTable: frequencyTable, customPhrases: customPhrases,
-                totalCommittedCharsCount: totalCommittedCharsCount,
-                pinnedWords: pinnedWords, forgottenWords: forgottenWords,
-                userBigrams: userBigrams
-            )
+            let snapshot = makeSnapshotLocked()
             saveToDiskAsync(snapshot)
             return
         }
@@ -932,12 +1007,7 @@ public final class UserLexicon: @unchecked Sendable {
         }
         hasPendingSave = false
         pendingSaveWorkItem = nil
-        let snapshot = PersistedData(
-            frequencyTable: frequencyTable, customPhrases: customPhrases,
-            totalCommittedCharsCount: totalCommittedCharsCount,
-            pinnedWords: pinnedWords, forgottenWords: forgottenWords,
-            userBigrams: userBigrams
-        )
+        let snapshot = makeSnapshotLocked()
         lock.unlock()
         Self.writeSnapshot(snapshot, to: storageURL)
     }
@@ -949,12 +1019,7 @@ public final class UserLexicon: @unchecked Sendable {
         let snapshot: PersistedData?
         if hasPendingSave {
             hasPendingSave = false
-            snapshot = PersistedData(
-                frequencyTable: frequencyTable, customPhrases: customPhrases,
-                totalCommittedCharsCount: totalCommittedCharsCount,
-                pinnedWords: pinnedWords, forgottenWords: forgottenWords,
-                userBigrams: userBigrams
-            )
+            snapshot = makeSnapshotLocked()
         } else {
             snapshot = nil
         }
@@ -969,6 +1034,7 @@ public final class UserLexicon: @unchecked Sendable {
     }
 
     private func loadFromDisk() {
+        SecureFileWriter.hardenExistingFile(at: storageURL)
         guard FileManager.default.fileExists(atPath: storageURL.path),
               let data = try? Data(contentsOf: storageURL),
               !data.isEmpty else {
@@ -986,6 +1052,9 @@ public final class UserLexicon: @unchecked Sendable {
         self.pinnedWords = sanitized.pinnedWords ?? [:]
         self.forgottenWords = sanitized.forgottenWords ?? [:]
         self.userBigrams = sanitized.userBigrams ?? [:]
+        self.deletedCustomPhrases = sanitized.deletedCustomPhrases ?? [:]
+        enforceFrequencyLimitsLocked()
+        enforceBigramLimitsLocked()
         recomputeLearnedEntryCountLocked()
         lock.unlock()
     }
@@ -994,6 +1063,7 @@ public final class UserLexicon: @unchecked Sendable {
         let backupURL = url.appendingPathExtension("corrupt")
         try? FileManager.default.removeItem(at: backupURL)
         try? FileManager.default.moveItem(at: url, to: backupURL)
+        SecureFileWriter.hardenExistingFile(at: backupURL)
     }
     
     private func saveToDiskAsync(_ snapshot: PersistedData) {
@@ -1005,7 +1075,11 @@ public final class UserLexicon: @unchecked Sendable {
 
     private static func writeSnapshot(_ snapshot: PersistedData, to url: URL) {
         if let encoded = try? JSONEncoder().encode(snapshot) {
-            try? encoded.write(to: url, options: .atomic)
+            try? SecureFileWriter.writePrivate(
+                encoded,
+                to: url,
+                tightenDirectoryPermissions: (url == defaultStorageURL)
+            )
         }
     }
 }

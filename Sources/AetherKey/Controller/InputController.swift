@@ -36,6 +36,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     // MARK: - State Management
     @MainActor public private(set) static weak var currentActive: AetherInputController?
     private static let syntheticEventTag: Int64 = 0x41455448
+    private static let maxCompositionLength: Int = 96
 
     private var compositionScheme: PinyinScheme = .full
     private var isCalculatorComposition: Bool {
@@ -95,7 +96,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     internal var caretAdvanceHandler: (() -> Bool)? = nil
     internal var forwardDeleteHandler: (() -> Bool)? = nil
     internal var frontmostBundleIdentifierProvider: (() -> String?)? = nil
-    internal var isSecureEventInputProvider: () -> Bool = { IsSecureEventInputEnabled() }
+    internal var isSecureEventInputProvider: () -> Bool = { SecureEventInputInspector.isActiveForFrontmostApp() }
 
     private static let manualModeLock = NSLock()
     nonisolated(unsafe) private static var manualModeOverrides: [String: InputMode] = [:]
@@ -133,8 +134,17 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         self.activeClient = sender as AnyObject?
         invalidateClientMetadataCache()
         onMainActor { Self.currentActive = self }
-        if clientChanged && !buffer.isEmpty {
-            clearState()
+        if clientChanged {
+            if !buffer.isEmpty {
+                clearState()
+            }
+            committedContext = ""
+            committedContextEnd = nil
+            lastCommittedChar = nil
+            compositionPrecedingChar = nil
+            lastLearnedCommits.removeAll()
+            lastCommitWasSmartPunctuation = false
+            punctuation.resetState()
         }
         shiftPressTime = 0
         shiftSoleModifier = false
@@ -216,14 +226,19 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         let dictionaryTitle: String
         if pendingWarmup() != nil {
             dictionaryTitle = "词库加载中…"
+        } else if settings.pinyinScheme == .wubi86 {
+            if WubiEngine.isSharedLoaded {
+                dictionaryTitle = "五笔 86 · \(WubiEngine.shared.entryCount.formatted()) 条编码 (已习得 \(UserLexicon.shared.learnedEntryCount) 词)"
+            } else {
+                WubiEngine.preloadSharedInBackground()
+                dictionaryTitle = "五笔 86 · 词库加载中…"
+            }
         } else {
-            let count = settings.pinyinScheme == .wubi86
-                ? "五笔 86 · \(WubiEngine.shared.entryCount.formatted()) 条编码"
-                : "\(PinyinLexicon.entryCount.formatted()) 条拼音词库"
+            let count = "\(PinyinLexicon.entryCount.formatted()) 条拼音词库"
             dictionaryTitle = "\(count) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)"
         }
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.9.0") · \(dictionaryTitle)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.10.0") · \(dictionaryTitle)",
             action: nil,
             keyEquivalent: ""
         )
@@ -375,6 +390,9 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private func selectScheme(_ scheme: PinyinScheme) {
         // Existing marked text keeps its original layout until committed or cancelled.
         AetherSettings.shared.pinyinScheme = scheme
+        if scheme == .wubi86 {
+            WubiEngine.preloadSharedInBackground()
+        }
     }
 
     @objc private func menuCheckForUpdates() {
@@ -518,7 +536,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         Task { @MainActor in
             let ok = await InputMethodRegistrar.refreshSystemAndReenable(
                 bundleURL: Bundle.main.bundleURL,
-                selectAfterRefresh: true
+                selectAfterRefresh: true,
+                allowSystemAgentRestart: false
             )
             StatusHUDHolder.shared.show(
                 badge: ok ? "刷新" : "提醒",
@@ -660,10 +679,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return true
         }
 
-        // Pass through Command / Control keyboard shortcuts instantly
+        // Pass through Command / Control keyboard shortcuts instantly without polluting
+        // the active document with uncommitted raw pinyin letters.
         if flags.contains(.command) || flags.contains(.control) {
             if !buffer.isEmpty {
-                commitRaw(client: sender)
+                resetComposition(client: sender)
             }
             return false
         }
@@ -1343,6 +1363,8 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         switch char {
         case "\u{1B}":
             return handleToolboxKeyEvent(keyCode: 53, characters: String(char), bareModifiers: [])
+        case "\u{7F}", "\u{08}":
+            return handleToolboxKeyEvent(keyCode: 51, characters: String(char), bareModifiers: [])
         case "\r", "\n", "\u{03}":
             return handleToolboxKeyEvent(keyCode: 36, characters: String(char), bareModifiers: [])
         case " ":
@@ -1355,8 +1377,16 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             return handleToolboxKeyEvent(keyCode: 126, characters: String(char), bareModifiers: [])
         case "\u{F701}":
             return handleToolboxKeyEvent(keyCode: 125, characters: String(char), bareModifiers: [])
+        case "\u{F702}":
+            return handleToolboxKeyEvent(keyCode: 123, characters: String(char), bareModifiers: [])
+        case "\u{F703}":
+            return handleToolboxKeyEvent(keyCode: 124, characters: String(char), bareModifiers: [])
         default:
             if let digit = char.wholeNumberValue, (1...9).contains(digit) {
+                return handleToolboxKeyEvent(keyCode: 0, characters: String(char), bareModifiers: [])
+            }
+            if !Self.isPrivateUseFunctionKey(String(char)),
+               !char.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
                 return handleToolboxKeyEvent(keyCode: 0, characters: String(char), bareModifiers: [])
             }
             return false
@@ -1417,6 +1447,12 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
     private func replaceComposition(_ range: Range<Int>, with text: String) {
         let clampedLower = max(0, min(range.lowerBound, buffer.count))
         let clampedUpper = max(clampedLower, min(range.upperBound, buffer.count))
+        let replacedLen = clampedUpper - clampedLower
+        let maxInsert = max(0, Self.maxCompositionLength - (buffer.count - replacedLen))
+        let boundedText = text.count > maxInsert ? String(text.prefix(maxInsert)) : text
+        if boundedText.isEmpty && replacedLen == 0 {
+            return
+        }
         let start = buffer.index(buffer.startIndex, offsetBy: clampedLower)
         let end = buffer.index(buffer.startIndex, offsetBy: clampedUpper)
 
@@ -1424,11 +1460,11 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         let rawClampedUpper = max(rawClampedLower, min(range.upperBound, rawBuffer.count))
         let rawStart = rawBuffer.index(rawBuffer.startIndex, offsetBy: rawClampedLower)
         let rawEnd = rawBuffer.index(rawBuffer.startIndex, offsetBy: rawClampedUpper)
-        rawBuffer.replaceSubrange(rawStart..<rawEnd, with: text)
+        rawBuffer.replaceSubrange(rawStart..<rawEnd, with: boundedText)
 
-        let lowered = text.lowercased()
+        let lowered = boundedText.lowercased()
         let keepCase = isCalculatorComposition || (buffer.isEmpty && lowered.hasPrefix("v"))
-        let normalized = (keepCase || lowered.count != text.count) ? text : lowered
+        let normalized = (keepCase || lowered.count != boundedText.count) ? boundedText : lowered
         buffer.replaceSubrange(start..<end, with: normalized)
         compositionCursor = clampedLower + normalized.count
         // Rebuild the full reading after an edit, including already selected prefixes.
@@ -2529,7 +2565,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             StatusHUDHolder.shared.show(badge: "已复制", title: "已复制到剪贴板", isAccent: true, anchorRect: nil, clientWindowLevel: nil)
             panel?.dismiss()
         }
-        panel.show(tab: tab, anchorRect: nil, clientWindowLevel: nil)
+        panel.show(tab: tab, anchorRect: nil, clientWindowLevel: nil, allowsDirectKeyFocus: true)
     }
 
     public func openToolbox(tab: ToolboxTab? = nil, client: Any? = nil) {
@@ -2622,19 +2658,33 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
 
     private func handleToolboxKeyEvent(keyCode: UInt16, characters: String?, bareModifiers: NSEvent.ModifierFlags) -> Bool {
         switch keyCode {
-        case 53: // Esc
+        case 53: // Esc: clear active filter first, or dismiss if already empty
             onMainActor {
                 guard let panel = ToolboxPanelHolder.visiblePanel else { return }
-                panel.dismiss()
+                if !panel.state.searchQuery.isEmpty {
+                    panel.state.searchQuery = ""
+                    panel.state.selectedIndex = 0
+                } else {
+                    panel.dismiss()
+                }
             }
             return true
-        case 126: // Up
+        case 51: // Backspace: delete last filter character without leaking to host document
+            onMainActor {
+                guard let panel = ToolboxPanelHolder.visiblePanel else { return }
+                if !panel.state.searchQuery.isEmpty {
+                    panel.state.searchQuery.removeLast()
+                    panel.state.selectedIndex = 0
+                }
+            }
+            return true
+        case 126, 123: // Up / Left
             onMainActor {
                 guard let panel = ToolboxPanelHolder.visiblePanel else { return }
                 panel.moveSelection(delta: -1)
             }
             return true
-        case 125: // Down
+        case 125, 124: // Down / Right
             onMainActor {
                 guard let panel = ToolboxPanelHolder.visiblePanel else { return }
                 panel.moveSelection(delta: 1)
@@ -2674,6 +2724,20 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
                 onMainActor {
                     guard let panel = ToolboxPanelHolder.visiblePanel else { return }
                     _ = panel.commitNumber(digit)
+                }
+                return true
+            }
+            if bareModifiers.subtracting([.shift]).isEmpty,
+               let chars = characters, !chars.isEmpty,
+               !Self.isPrivateUseFunctionKey(chars),
+               !chars.unicodeScalars.allSatisfy(CharacterSet.controlCharacters.contains) {
+                let appended = chars
+                onMainActor {
+                    guard let panel = ToolboxPanelHolder.visiblePanel else { return }
+                    if panel.state.searchQuery.count < 48 {
+                        panel.state.searchQuery.append(appended)
+                        panel.state.selectedIndex = 0
+                    }
                 }
                 return true
             }

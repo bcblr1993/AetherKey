@@ -7,7 +7,7 @@ import Sparkle
 public final class UpdateController: NSObject, ObservableObject, SPUUpdaterDelegate, @MainActor SPUStandardUserDriverDelegate {
     public static let shared = UpdateController()
     public static let checkInterval: TimeInterval = 6 * 60 * 60
-    public static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.9.0" }
+    public static var version: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.10.0" }
     public enum State { case notChecked, checking, current, available, failed }
     private var controller: SPUStandardUpdaterController?
     private var cancellables = Set<AnyCancellable>()
@@ -16,6 +16,7 @@ public final class UpdateController: NSObject, ObservableObject, SPUUpdaterDeleg
     @Published public private(set) var availableVersion: String?
     @Published public private(set) var lastCheckedAt: Date?
     @Published public private(set) var nextCheckAt: Date?
+    @Published public private(set) var lastErrorMessage: String?
     @Published public var automaticallyChecksForUpdates = true {
         didSet {
             controller?.updater.automaticallyChecksForUpdates = automaticallyChecksForUpdates
@@ -77,7 +78,11 @@ public final class UpdateController: NSObject, ObservableObject, SPUUpdaterDeleg
     @objc public func checkForUpdates() {
         start()
         canCheckForUpdates = controller?.updater.canCheckForUpdates ?? canCheckForUpdates
-        guard canCheckForUpdates else { return }
+        guard canCheckForUpdates else {
+            lastErrorMessage = "当前正在执行更新会话，请稍后再试。"
+            return
+        }
+        lastErrorMessage = nil
         state = .checking
         NSApp.activate(ignoringOtherApps: true)
         controller?.checkForUpdates(nil)
@@ -85,11 +90,13 @@ public final class UpdateController: NSObject, ObservableObject, SPUUpdaterDeleg
 
     public func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         availableVersion = item.displayVersionString
+        lastErrorMessage = nil
         state = .available
     }
 
     public func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
         availableVersion = nil
+        lastErrorMessage = nil
         state = .current
     }
 
@@ -98,6 +105,19 @@ public final class UpdateController: NSObject, ObservableObject, SPUUpdaterDeleg
     }
 
     public func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
-        if error != nil, state != .available, state != .current { state = .failed }
+        guard let error else { return }
+        let nsError = error as NSError
+        // Ignore expected "already up to date" or user-dismissed update prompts.
+        if nsError.domain == SUSparkleErrorDomain && nsError.code == Int(SUError.noUpdateError.rawValue) {
+            return
+        }
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
+            if state == .checking { state = availableVersion != nil ? .available : .current }
+            return
+        }
+        if state != .available {
+            state = .failed
+            lastErrorMessage = error.localizedDescription
+        }
     }
 }

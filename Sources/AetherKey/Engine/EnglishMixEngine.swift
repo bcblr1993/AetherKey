@@ -41,9 +41,11 @@ public final class EnglishMixEngine: Sendable {
         let mixEligibleKeys: Set<String>
     }
 
+    #if DEBUG
     private static let sourceRoot: URL = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent()
         .deletingLastPathComponent().deletingLastPathComponent()
+    #endif
 
     private let customResourceURL: URL?
     private let state = OSAllocatedUnfairLock<LexiconData?>(initialState: nil)
@@ -286,7 +288,9 @@ public final class EnglishMixEngine: Sendable {
         } else {
             candidates.append(Bundle.main.url(forResource: "english_lexicon", withExtension: "json"))
             candidates.append(Bundle(for: EnglishMixEngine.self).url(forResource: "english_lexicon", withExtension: "json"))
+            #if DEBUG
             candidates.append(sourceRoot.appendingPathComponent("Resources/english_lexicon.json"))
+            #endif
         }
 
         for case let url? in candidates {

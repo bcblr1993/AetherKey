@@ -14,7 +14,12 @@ public struct UpdateSettingsView: View {
         case .checking: "正在检查更新…"
         case .current: "当前没有可安装的新版本"
         case .available: "发现新版本 \(updater.availableVersion ?? "")"
-        case .failed: "暂时无法检查，请稍后重试"
+        case .failed:
+            if let err = updater.lastErrorMessage, !err.isEmpty {
+                "暂时无法检查：\(err)"
+            } else {
+                "暂时无法检查，请稍后重试"
+            }
         }
     }
 
@@ -86,7 +91,8 @@ public struct UpdateSettingsView: View {
                         Task { @MainActor in
                             let ok = await InputMethodRegistrar.refreshSystemAndReenable(
                                 bundleURL: Bundle.main.bundleURL,
-                                selectAfterRefresh: true
+                                selectAfterRefresh: true,
+                                allowSystemAgentRestart: false
                             )
                             isRefreshingInputMenu = false
                             inputMenuMessage = ok ? "已刷新系统输入法菜单并确认 AetherKey 可用。" : "已尝试刷新，如仍未显示请在键盘设置中重新添加。"

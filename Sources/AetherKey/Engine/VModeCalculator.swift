@@ -19,13 +19,22 @@ public final class VModeCalculator: Sendable {
         let weekdayEn = make("EEEE", locale: "en_US")
         let iso8601: ISO8601DateFormatter = {
             let f = ISO8601DateFormatter()
-            f.timeZone = .current
+            f.timeZone = .autoupdatingCurrent
             return f
         }()
+
+        func formatISO8601(_ date: Date) -> String {
+            let currentTZ = TimeZone.autoupdatingCurrent
+            if iso8601.timeZone != currentTZ {
+                iso8601.timeZone = currentTZ
+            }
+            return iso8601.string(from: date)
+        }
 
         private static func make(_ format: String, locale: String) -> DateFormatter {
             let df = DateFormatter()
             df.locale = Locale(identifier: locale)
+            df.timeZone = .autoupdatingCurrent
             df.dateFormat = format
             return df
         }
@@ -144,7 +153,7 @@ public final class VModeCalculator: Sendable {
         let lower = expression.lowercased()
         if lower == "now" || lower == "dt" || lower == "datetime" {
             let (s1, s2, s3) = formatters.withLock {
-                ($0.dateTimeISO.string(from: now), $0.dateTimeZh.string(from: now), $0.iso8601.string(from: now))
+                ($0.dateTimeISO.string(from: now), $0.dateTimeZh.string(from: now), $0.formatISO8601(now))
             }
             results.append(Candidate(text: s1, comment: "日期时间", isVMode: true))
             results.append(Candidate(text: s2, comment: "日期时间 (中文)", isVMode: true))

@@ -220,16 +220,18 @@ public struct CandidateListView: View {
                 }
             }
 
-            Button { onToggleViewMode?() } label: {
-                Image(systemName: viewMode == .scroll ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
+            if layoutOrientation != .vertical {
+                Button { onToggleViewMode?() } label: {
+                    Image(systemName: viewMode == .scroll ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(viewMode == .scroll ? "收起候选词 · ⌥Tab" : "展开候选词 · ⌥Tab")
+                .accessibilityLabel(viewMode == .scroll ? "收起候选词" : "展开候选词")
             }
-            .buttonStyle(.plain)
-            .help(viewMode == .scroll ? "收起候选词 · ⌥Tab" : "展开候选词 · ⌥Tab")
-            .accessibilityLabel(viewMode == .scroll ? "收起候选词" : "展开候选词")
         }
         .padding(.leading, 10)
         .padding(.trailing, 4)

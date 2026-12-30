@@ -231,6 +231,9 @@ public final class PinyinEngine: Sendable {
         return dp[n]?.tokens ?? []
     }
     
+    /// Pre-sorted list of all valid syllables so hot-path `expandPrefix` avoids sorting on every call.
+    private static let sortedAllSyllables: [String] = PinyinLexicon.allSyllables.sorted()
+
     /// Expands an incomplete syllable prefix or initial consonant to top full syllables.
     private func expandPrefix(_ prefix: String) -> [String] {
         var results: [String] = []
@@ -249,7 +252,7 @@ public final class PinyinEngine: Sendable {
         }
         
         // Also find all syllables starting with prefix
-        for s in PinyinLexicon.allSyllables.sorted() where s.hasPrefix(prefix) && !seen.contains(s) {
+        for s in Self.sortedAllSyllables where s.hasPrefix(prefix) && !seen.contains(s) {
             seen.insert(s)
             results.append(s)
         }
@@ -258,8 +261,9 @@ public final class PinyinEngine: Sendable {
     
     /// Generates fuzzy pinyin variants for a syllable when fuzzy pinyin is enabled.
     private func fuzzySyllableVariants(_ s: String) -> [String] {
-        guard AetherSettings.shared.isFuzzyPinyinEnabled else { return [] }
-        let rules = AetherSettings.shared.fuzzyPinyinRules
+        let settings = AetherSettings.shared.snapshot
+        guard settings.isFuzzyPinyinEnabled else { return [] }
+        let rules = settings.fuzzyPinyinRules
         guard !rules.isEmpty else { return [] }
         var variants: [String] = []
         var seen = Set<String>([s])

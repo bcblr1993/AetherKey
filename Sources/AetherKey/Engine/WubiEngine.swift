@@ -1,9 +1,34 @@
 import Foundation
+import os
 
 /// Table lookup only: the LGPL-3.0 Rime table is shipped unmodified and replaceable.
 /// No Rime code or runtime dependency is linked into AetherKey.
 public final class WubiEngine: @unchecked Sendable {
-    public static let shared = WubiEngine()
+    private static let sharedLoadedState = OSAllocatedUnfairLock<Bool>(initialState: false)
+    private static let preloadRequestedState = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    public static var isSharedLoaded: Bool {
+        sharedLoadedState.withLock { $0 }
+    }
+
+    /// Warms `WubiEngine.shared` on a background queue without blocking the IMK main thread.
+    public static func preloadSharedInBackground() {
+        let shouldStart = preloadRequestedState.withLock { started -> Bool in
+            if started { return false }
+            started = true
+            return true
+        }
+        guard shouldStart else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = WubiEngine.shared.entryCount
+        }
+    }
+
+    public static let shared: WubiEngine = {
+        let instance = WubiEngine()
+        sharedLoadedState.withLock { $0 = true }
+        return instance
+    }()
     public static func learningKey(_ code: String) -> String { "wubi86:" + code.lowercased() }
 
     private struct Entry {
