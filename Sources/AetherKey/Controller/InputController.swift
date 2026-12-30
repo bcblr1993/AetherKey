@@ -238,7 +238,7 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
             dictionaryTitle = "\(count) (已习得 \(UserLexicon.shared.learnedEntryCount) 词)"
         }
         let statsItem = NSMenuItem(
-            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.10.0") · \(dictionaryTitle)",
+            title: "AetherKey \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "3.10.1") · \(dictionaryTitle)",
             action: nil,
             keyEquivalent: ""
         )
@@ -2870,18 +2870,21 @@ public final class AetherInputController: IMKInputController, @unchecked Sendabl
         if usedMouseFallback {
             let expectedGeneration = compositionGeneration
             for delay in [0.02, 0.08] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    guard let self, !self.buffer.isEmpty, self.compositionGeneration == expectedGeneration,
-                          self.lastCompositionCaretRect == nil,
-                          let resolvedCaret = self.queryHostCaretRect(client: self.activeClient) else { return }
-                    self.lastCompositionCaretRect = resolvedCaret
-                    let resolvedTarget = self.resolveClient(self.activeClient)
-                    let level = (resolvedTarget as? IMKTextInput)?.windowLevel()
-                    let elevated = self.compatibilityProfile(for: resolvedTarget).usesElevatedOverlayWindowLevel
-                    MainActor.assumeIsolated {
-                        CandidatePanelHolder.shared.resetAnchor()
-                        CandidatePanelHolder.shared.show(caretRect: resolvedCaret, clientWindowLevel: level, elevatedOverlay: elevated)
+                onMainActor { [weak self] in
+                    let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+                        guard let self, !self.buffer.isEmpty, self.compositionGeneration == expectedGeneration,
+                              self.lastCompositionCaretRect == nil,
+                              let resolvedCaret = self.queryHostCaretRect(client: self.activeClient) else { return }
+                        self.lastCompositionCaretRect = resolvedCaret
+                        let resolvedTarget = self.resolveClient(self.activeClient)
+                        let level = (resolvedTarget as? IMKTextInput)?.windowLevel()
+                        let elevated = self.compatibilityProfile(for: resolvedTarget).usesElevatedOverlayWindowLevel
+                        MainActor.assumeIsolated {
+                            CandidatePanelHolder.shared.resetAnchor()
+                            CandidatePanelHolder.shared.show(caretRect: resolvedCaret, clientWindowLevel: level, elevatedOverlay: elevated)
+                        }
                     }
+                    RunLoop.main.add(timer, forMode: .common)
                 }
             }
         }

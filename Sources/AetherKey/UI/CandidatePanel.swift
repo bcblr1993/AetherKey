@@ -180,7 +180,7 @@ public final class CandidatePanel: NSPanel, @unchecked Sendable {
     private var lastMeasuredOrientation: CandidateLayoutOrientation? = nil
     private var lastMeasuredFontSize: CGFloat? = nil
     private var presentationGeneration = 0
-    private var fadeTimer: DispatchSourceTimer?
+    private var fadeTimer: Timer?
     private var fadeCompletion: (() -> Void)?
 
     public init() {
@@ -311,7 +311,7 @@ public final class CandidatePanel: NSPanel, @unchecked Sendable {
         updatePosition(caretRect: normalizedCaret)
         if wasVisible {
             if levelChanged || !isVisible || fadeTimer != nil {
-                fadeTimer?.cancel()
+                fadeTimer?.invalidate()
                 fadeTimer = nil
                 fadeCompletion = nil
                 presentationGeneration += 1
@@ -320,29 +320,32 @@ public final class CandidatePanel: NSPanel, @unchecked Sendable {
             }
             return
         }
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let immediate = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || NSApp.modalWindow != nil
         // Continue from the current opacity if a new composition interrupts dismissal.
-        if !isVisible { alphaValue = reduceMotion ? 1 : 0 }
+        if !isVisible { alphaValue = immediate ? 1 : 0 }
         orderFrontRegardless()
-        fade(to: 1, duration: reduceMotion ? 0 : 0.13)
+        fade(to: 1, duration: immediate ? 0 : 0.13)
     }
 
     public func dismiss() {
-        guard state.isVisible else { return }
+        let wasStateVisible = state.isVisible
+        guard wasStateVisible || isVisible else { return }
         state.isVisible = false
         resetAnchor()
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        fade(to: 0, duration: reduceMotion ? 0 : 0.08) { [weak self] in
+        let immediate = !wasStateVisible
+            || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            || NSApp.modalWindow != nil
+        fade(to: 0, duration: immediate ? 0 : 0.08) { [weak self] in
             guard let self, !self.state.isVisible else { return }
             self.orderOut(nil)
             self.alphaValue = 1
         }
     }
 
-    // Explicitly cancel the previous fade. Overlapping NSWindow animator proxies can
-    // otherwise finish an old fade-out after a new composition has already appeared.
+    // Explicitly cancel the previous fade and schedule on RunLoop.main (.common modes)
+    // so dismissal still completes even when DispatchQueue.main is nested inside a modal alert.
     private func fade(to target: CGFloat, duration: TimeInterval, completion: (() -> Void)? = nil) {
-        fadeTimer?.cancel()
+        fadeTimer?.invalidate()
         fadeTimer = nil
         fadeCompletion = completion
         presentationGeneration += 1
@@ -355,23 +358,46 @@ public final class CandidatePanel: NSPanel, @unchecked Sendable {
         let generation = presentationGeneration
         let initialAlpha = alphaValue
         let start = CACurrentMediaTime()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self else {
+                t.invalidate()
+                return
+            }
+            let shouldInvalidate = MainActor.assumeIsolated { () -> Bool in
+                guard self.presentationGeneration == generation else {
+                    return true
+                }
+                let progress = min(1, (CACurrentMediaTime() - start) / duration)
+                let eased = 1 - pow(1 - progress, 3)
+                self.alphaValue = initialAlpha + (target - initialAlpha) * eased
+                if progress >= 1 {
+                    self.fadeTimer = nil
+                    let completion = self.fadeCompletion
+                    self.fadeCompletion = nil
+                    completion?()
+                    return true
+                }
+                return false
+            }
+            if shouldInvalidate {
+                t.invalidate()
+            }
+        }
         fadeTimer = timer
-        timer.schedule(deadline: .now(), repeating: .milliseconds(16))
-        timer.setEventHandler { [weak self] in
-            guard let self, self.presentationGeneration == generation else { return }
-            let progress = min(1, (CACurrentMediaTime() - start) / duration)
-            let eased = 1 - pow(1 - progress, 3)
-            self.alphaValue = initialAlpha + (target - initialAlpha) * eased
-            if progress >= 1 {
-                self.fadeTimer?.cancel()
+        RunLoop.main.add(timer, forMode: .common)
+        // Dual-channel deadline safeguard: if DispatchQueue.main is flooded and delays
+        // CFRunLoop timer servicing, complete the fade deterministically once elapsed.
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.016) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.presentationGeneration == generation, self.fadeTimer != nil else { return }
+                self.fadeTimer?.invalidate()
                 self.fadeTimer = nil
+                self.alphaValue = target
                 let completion = self.fadeCompletion
                 self.fadeCompletion = nil
                 completion?()
             }
         }
-        timer.resume()
     }
 }
 
@@ -435,8 +461,9 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
     public let state = StatusHUDState()
     private var hostingView: NSHostingView<StatusHUDView>!
     private var generation = 0
-    private var hideWorkItem: DispatchWorkItem?
-    private var fadeTimer: DispatchSourceTimer?
+    private var hideTimer: Timer?
+    private var fadeTimer: Timer?
+    private var fadeCompletion: (() -> Void)?
 
     public init() {
         super.init(
@@ -471,10 +498,11 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
     }
 
     public func show(badge: String, title: String, isAccent: Bool = true, anchorRect: NSRect?, clientWindowLevel: CGWindowLevel? = nil, elevatedOverlay: Bool = false) {
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
-        fadeTimer?.cancel()
+        hideTimer?.invalidate()
+        hideTimer = nil
+        fadeTimer?.invalidate()
         fadeTimer = nil
+        fadeCompletion = nil
         generation += 1
         let currentGeneration = generation
 
@@ -510,29 +538,33 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
         )
         if frame != frameRect { setFrame(frameRect, display: true, animate: false) }
 
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if !isVisible { alphaValue = reduceMotion ? 1 : 0 }
+        let immediate = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || NSApp.modalWindow != nil
+        if !isVisible { alphaValue = immediate ? 1 : 0 }
         orderFrontRegardless()
-        fade(to: 1, duration: reduceMotion ? 0 : 0.09, generation: currentGeneration)
+        fade(to: 1, duration: immediate ? 0 : 0.09, generation: currentGeneration)
 
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.generation == currentGeneration else { return }
-            let dur = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.15
-            self.fade(to: 0, duration: dur, generation: currentGeneration) { [weak self] in
+        let timer = Timer(timeInterval: 0.65, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
                 guard let self, self.generation == currentGeneration else { return }
-                self.orderOut(nil)
-                self.alphaValue = 1
+                self.hideTimer = nil
+                let dur = (NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || NSApp.modalWindow != nil) ? 0 : 0.15
+                self.fade(to: 0, duration: dur, generation: currentGeneration) { [weak self] in
+                    guard let self, self.generation == currentGeneration else { return }
+                    self.orderOut(nil)
+                    self.alphaValue = 1
+                }
             }
         }
-        hideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.65, execute: work)
+        hideTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     public func hideImmediately() {
-        hideWorkItem?.cancel()
-        hideWorkItem = nil
-        fadeTimer?.cancel()
+        hideTimer?.invalidate()
+        hideTimer = nil
+        fadeTimer?.invalidate()
         fadeTimer = nil
+        fadeCompletion = nil
         generation += 1
         if isVisible {
             orderOut(nil)
@@ -541,30 +573,55 @@ public final class StatusHUDPanel: NSPanel, @unchecked Sendable {
     }
 
     private func fade(to target: CGFloat, duration: TimeInterval, generation expectedGen: Int, completion: (() -> Void)? = nil) {
-        fadeTimer?.cancel()
+        fadeTimer?.invalidate()
         fadeTimer = nil
+        fadeCompletion = completion
         guard duration > 0 else {
             alphaValue = target
+            fadeCompletion = nil
             completion?()
             return
         }
         let initialAlpha = alphaValue
         let start = CACurrentMediaTime()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self else {
+                t.invalidate()
+                return
+            }
+            let shouldInvalidate = MainActor.assumeIsolated { () -> Bool in
+                guard self.generation == expectedGen else {
+                    return true
+                }
+                let progress = min(1, (CACurrentMediaTime() - start) / duration)
+                let eased = 1 - pow(1 - progress, 3)
+                self.alphaValue = initialAlpha + (target - initialAlpha) * eased
+                if progress >= 1 {
+                    self.fadeTimer = nil
+                    let completion = self.fadeCompletion
+                    self.fadeCompletion = nil
+                    completion?()
+                    return true
+                }
+                return false
+            }
+            if shouldInvalidate {
+                t.invalidate()
+            }
+        }
         fadeTimer = timer
-        timer.schedule(deadline: .now(), repeating: .milliseconds(16))
-        timer.setEventHandler { [weak self] in
-            guard let self, self.generation == expectedGen else { return }
-            let progress = min(1, (CACurrentMediaTime() - start) / duration)
-            let eased = 1 - pow(1 - progress, 3)
-            self.alphaValue = initialAlpha + (target - initialAlpha) * eased
-            if progress >= 1 {
-                self.fadeTimer?.cancel()
+        RunLoop.main.add(timer, forMode: .common)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.016) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.generation == expectedGen, self.fadeTimer != nil else { return }
+                self.fadeTimer?.invalidate()
                 self.fadeTimer = nil
+                self.alphaValue = target
+                let completion = self.fadeCompletion
+                self.fadeCompletion = nil
                 completion?()
             }
         }
-        timer.resume()
     }
 }
 

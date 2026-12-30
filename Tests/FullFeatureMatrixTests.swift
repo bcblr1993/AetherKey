@@ -441,4 +441,40 @@ struct FullFeatureMatrixTests {
         #expect(controller.handle(keyEvent("\u{1B}", code: 53), client: client))
         #expect(!toolbox.state.isVisible)
     }
+
+    @Test("3.10.1: CandidatePanel and ToolboxPanel dismiss cleanly even under NSModalPanelRunLoopMode")
+    @MainActor
+    func panelsDismissUnderModalRunLoopMode() {
+        let candidatePanel = CandidatePanel()
+        candidatePanel.state.inputString = "yisi"
+        candidatePanel.state.candidates = [Candidate(text: "意思")]
+        candidatePanel.show(caretRect: NSRect(x: 200, y: 200, width: 1, height: 20))
+        #expect(candidatePanel.state.isVisible)
+        #expect(candidatePanel.isVisible)
+
+        // Dismiss and pump RunLoop strictly in `.modalPanel` mode (where DispatchQueue.main is blocked during NSAlert.runModal)
+        candidatePanel.dismiss()
+        #expect(!candidatePanel.state.isVisible)
+        let deadline = Date().addingTimeInterval(0.25)
+        while candidatePanel.isVisible && Date() < deadline {
+            RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.02))
+        }
+        #expect(!candidatePanel.isVisible, "CandidatePanel must orderOut even when RunLoop is stuck in .modalPanel mode")
+
+        // If window somehow remained onscreen while state.isVisible == false, a follow-up dismiss() still orders it out immediately
+        candidatePanel.orderFrontRegardless()
+        #expect(candidatePanel.isVisible)
+        candidatePanel.dismiss()
+        #expect(!candidatePanel.isVisible)
+
+        let toolbox = ToolboxPanel()
+        toolbox.show(tab: .symbols, anchorRect: NSRect(x: 200, y: 200, width: 1, height: 20))
+        #expect(toolbox.isVisible)
+        toolbox.dismiss()
+        let toolboxDeadline = Date().addingTimeInterval(0.25)
+        while toolbox.isVisible && Date() < toolboxDeadline {
+            RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.02))
+        }
+        #expect(!toolbox.isVisible, "ToolboxPanel must orderOut even when RunLoop is stuck in .modalPanel mode")
+    }
 }

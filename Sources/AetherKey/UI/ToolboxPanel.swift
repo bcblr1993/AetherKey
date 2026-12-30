@@ -531,7 +531,7 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
     public let state = ToolboxPanelState()
     private var hostingView: NSHostingView<ToolboxPanelRootView>!
     private var presentationGeneration = 0
-    private var fadeTimer: DispatchSourceTimer?
+    private var fadeTimer: Timer?
     private var fadeCompletion: (() -> Void)?
 
     public init() {
@@ -604,7 +604,7 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
 
         if wasVisible {
             if levelChanged || !isVisible || fadeTimer != nil {
-                fadeTimer?.cancel()
+                fadeTimer?.invalidate()
                 fadeTimer = nil
                 fadeCompletion = nil
                 presentationGeneration += 1
@@ -617,23 +617,26 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
             }
             return
         }
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if !isVisible { alphaValue = reduceMotion ? 1 : 0 }
+        let immediate = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || NSApp.modalWindow != nil
+        if !isVisible { alphaValue = immediate ? 1 : 0 }
         if allowsDirectKeyFocus {
             makeKeyAndOrderFront(nil)
         } else {
             orderFrontRegardless()
         }
-        fade(to: 1, duration: reduceMotion ? 0 : 0.13)
+        fade(to: 1, duration: immediate ? 0 : 0.13)
     }
 
     public func dismiss() {
-        guard state.isVisible else { return }
+        let wasStateVisible = state.isVisible
+        guard wasStateVisible || isVisible else { return }
         state.isVisible = false
         state.searchQuery = ""
         state.allowsDirectKeyFocus = false
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        fade(to: 0, duration: reduceMotion ? 0 : 0.08) { [weak self] in
+        let immediate = !wasStateVisible
+            || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            || NSApp.modalWindow != nil
+        fade(to: 0, duration: immediate ? 0 : 0.08) { [weak self] in
             guard let self, !self.state.isVisible else { return }
             self.orderOut(nil)
             self.alphaValue = 1
@@ -706,7 +709,7 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
     }
 
     private func fade(to target: CGFloat, duration: TimeInterval, completion: (() -> Void)? = nil) {
-        fadeTimer?.cancel()
+        fadeTimer?.invalidate()
         fadeTimer = nil
         fadeCompletion = completion
         presentationGeneration += 1
@@ -719,25 +722,44 @@ public final class ToolboxPanel: NSPanel, @unchecked Sendable {
         let generation = presentationGeneration
         let initialAlpha = alphaValue
         let start = CACurrentMediaTime()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        fadeTimer = timer
-        timer.schedule(deadline: .now(), repeating: .milliseconds(16))
-        timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self, self.presentationGeneration == generation else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
+            guard let self else {
+                t.invalidate()
+                return
+            }
+            let shouldInvalidate = MainActor.assumeIsolated { () -> Bool in
+                guard self.presentationGeneration == generation else {
+                    return true
+                }
                 let progress = min(1, (CACurrentMediaTime() - start) / duration)
                 let eased = 1 - pow(1 - progress, 3)
                 self.alphaValue = initialAlpha + (target - initialAlpha) * eased
                 if progress >= 1 {
-                    self.fadeTimer?.cancel()
                     self.fadeTimer = nil
                     let completion = self.fadeCompletion
                     self.fadeCompletion = nil
                     completion?()
+                    return true
                 }
+                return false
+            }
+            if shouldInvalidate {
+                t.invalidate()
             }
         }
-        timer.resume()
+        fadeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.016) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.presentationGeneration == generation, self.fadeTimer != nil else { return }
+                self.fadeTimer?.invalidate()
+                self.fadeTimer = nil
+                self.alphaValue = target
+                let completion = self.fadeCompletion
+                self.fadeCompletion = nil
+                completion?()
+            }
+        }
     }
 }
 
